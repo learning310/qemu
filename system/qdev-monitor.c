@@ -19,6 +19,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/core/sysbus.h"
+#include "monitor/bus-finder.h"
 #include "monitor/hmp.h"
 #include "monitor/hmp-completion.h"
 #include "monitor/monitor.h"
@@ -649,6 +650,16 @@ BusState *qdev_find_default_bus(DeviceClass *dc, Error **errp)
     return bus;
 }
 
+static inline bool qdev_post_find_bus(DeviceClass *dc)
+{
+    return is_bus_finder_type(dc);
+}
+
+static inline BusState *qdev_find_bus_post_device(DeviceState *dev)
+{
+    return bus_finder_select_bus(dev);
+}
+
 DeviceState *qdev_device_add_from_qdict(const QDict *opts,
                                         bool from_json, Error **errp)
 {
@@ -659,6 +670,7 @@ DeviceState *qdev_device_add_from_qdict(const QDict *opts,
     DeviceState *dev;
     BusState *bus = NULL;
     QDict *properties;
+    bool post_bus = false;
 
     driver = qdict_get_try_str(opts, "driver");
     if (!driver) {
@@ -685,9 +697,13 @@ DeviceState *qdev_device_add_from_qdict(const QDict *opts,
             return NULL;
         }
     } else if (dc->bus_type != NULL) {
-        bus = qdev_find_default_bus(dc, errp);
-        if (!bus) {
-            return NULL;
+        if (qdev_post_find_bus(dc)) {
+            post_bus = true;             /* Wait for bus-finder to arbitrate. */
+        } else {
+            bus = qdev_find_default_bus(dc, errp);
+            if (!bus) {
+                return NULL;
+            }
         }
     }
 
@@ -710,7 +726,7 @@ DeviceState *qdev_device_add_from_qdict(const QDict *opts,
     dev = qdev_new(driver);
 
     /* Check whether the hotplug is allowed by the machine */
-    if (phase_check(PHASE_MACHINE_READY) &&
+    if (!post_bus && phase_check(PHASE_MACHINE_READY) &&
         !qdev_hotplug_allowed(dev, bus, errp)) {
         goto err_del_dev;
     }
@@ -735,6 +751,20 @@ DeviceState *qdev_device_add_from_qdict(const QDict *opts,
     qobject_unref(properties);
     if (*errp) {
         goto err_del_dev;
+    }
+
+    if (post_bus) {
+        bus = qdev_find_bus_post_device(dev);
+        if (!bus) {
+            error_setg(errp, "No proper '%s' bus found for device '%s'",
+                       dc->bus_type, driver);
+            goto err_del_dev;
+        }
+
+        if (phase_check(PHASE_MACHINE_READY) &&
+            !qdev_hotplug_allowed(dev, bus, errp)) {
+            goto err_del_dev;
+        }
     }
 
     if (!qdev_realize(dev, bus, errp)) {

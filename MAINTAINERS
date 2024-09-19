@@ -3670,8 +3670,10 @@ F: hw/core/qdev*
 F: hw/core/bus.c
 F: hw/core/sysbus.c
 F: include/hw/core/qdev*
+F: include/monitor/bus-finder.h
 F: include/monitor/qdev.h
 F: qapi/qdev.json
+F: system/bus-finder.c
 F: system/qdev-monitor.c
 F: stubs/qdev.c
 F: tests/unit/test-qdev-global-props.c
