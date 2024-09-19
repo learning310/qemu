@@ -104,22 +104,10 @@ static void pc_init1(MachineState *machine, const char *pci_type)
     PCMachineState *pcms = PC_MACHINE(machine);
     PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
     X86MachineState *x86ms = X86_MACHINE(machine);
-    MemoryRegion *system_memory = get_system_memory();
-    MemoryRegion *system_io = get_system_io();
-    Object *phb;
-    ISABus *isa_bus;
-    Object *piix4_pm = NULL;
-    qemu_irq smi_irq;
-    GSIState *gsi_state;
-    MemoryRegion *ram_memory;
-    MemoryRegion *pci_memory = NULL;
     ram_addr_t lowmem;
-    uint64_t hole64_size = 0;
-    PCIDevice *pci_dev;
-    DeviceState *dev;
-    size_t i;
 
     assert(pcmc->pci_enabled);
+    pcms->pci_type = pci_type;
 
     /*
      * Calculate ram split, for memory below and above 4G.  It's a bit
@@ -153,9 +141,9 @@ static void pc_init1(MachineState *machine, const char *pci_type)
      *    qemu -M pc,max-ram-below-4g=4G -m 3968M  -> 3968M low (=4G-128M)
      */
     if (xen_enabled()) {
-        xen_hvm_init_pc(pcms, &ram_memory);
+        xen_hvm_init_pc(pcms, &pcms->pre_config_ram);
     } else {
-        ram_memory = machine->ram;
+        pcms->pre_config_ram = machine->ram;
         if (!pcms->max_ram_below_4g) {
             pcms->max_ram_below_4g = 0xe0000000; /* default: 3.5G */
         }
@@ -185,6 +173,25 @@ static void pc_init1(MachineState *machine, const char *pci_type)
 
     pc_machine_init_sgx_epc(pcms);
     x86_cpus_init(x86ms, pcmc->default_cpu_version);
+}
+
+static void pc_post_init1(MachineState *machine)
+{
+    PCMachineState *pcms = PC_MACHINE(machine);
+    PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
+    X86MachineState *x86ms = X86_MACHINE(machine);
+    MemoryRegion *system_memory = get_system_memory();
+    MemoryRegion *system_io = get_system_io();
+    Object *phb;
+    ISABus *isa_bus;
+    Object *piix4_pm = NULL;
+    qemu_irq smi_irq;
+    GSIState *gsi_state;
+    MemoryRegion *pci_memory = NULL;
+    uint64_t hole64_size = 0;
+    PCIDevice *pci_dev;
+    DeviceState *dev;
+    size_t i;
 
     if (kvm_enabled()) {
         kvmclock_create(pcmc->kvmclock_create_always);
@@ -196,7 +203,7 @@ static void pc_init1(MachineState *machine, const char *pci_type)
     phb = OBJECT(qdev_new(TYPE_I440FX_PCI_HOST_BRIDGE));
     object_property_add_child(OBJECT(machine), "i440fx", phb);
     object_property_set_link(phb, PCI_HOST_PROP_RAM_MEM,
-                             OBJECT(ram_memory), &error_fatal);
+                             OBJECT(pcms->pre_config_ram), &error_fatal);
     object_property_set_link(phb, PCI_HOST_PROP_PCI_MEM,
                              OBJECT(pci_memory), &error_fatal);
     object_property_set_link(phb, PCI_HOST_PROP_SYSTEM_MEM,
@@ -207,7 +214,7 @@ static void pc_init1(MachineState *machine, const char *pci_type)
                              x86ms->below_4g_mem_size, &error_fatal);
     object_property_set_uint(phb, PCI_HOST_ABOVE_4G_MEM_SIZE,
                              x86ms->above_4g_mem_size, &error_fatal);
-    object_property_set_str(phb, I440FX_HOST_PROP_PCI_TYPE, pci_type,
+    object_property_set_str(phb, I440FX_HOST_PROP_PCI_TYPE, pcms->pci_type,
                             &error_fatal);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(phb), &error_fatal);
 
@@ -382,6 +389,7 @@ static void pc_xen_hvm_init(MachineState *machine)
     pc_init1(machine, xen_igd_gfx_pt_enabled()
                       ? TYPE_IGD_PASSTHROUGH_I440FX_PCI_DEVICE
                       : TYPE_I440FX_PCI_DEVICE);
+    pc_post_init1(machine);
 
     xen_igd_reserve_slot(pcms->pcibus);
     pci_create_simple(pcms->pcibus, -1, "xen-platform");
@@ -414,6 +422,7 @@ static void pc_i440fx_machine_options(MachineClass *m)
     m->default_nic = "e1000";
     m->no_floppy = !module_object_class_by_name(TYPE_ISA_FDC);
     m->no_parallel = !module_object_class_by_name(TYPE_ISA_PARALLEL);
+    m->post_init = pc_post_init1;
     machine_class_allow_dynamic_sysbus_dev(m, TYPE_RAMFB_DEVICE);
     machine_class_allow_dynamic_sysbus_dev(m, TYPE_VMBUS_BRIDGE);
     machine_class_allow_dynamic_sysbus_dev(m, TYPE_UEFI_VARS_X64);
@@ -657,6 +666,7 @@ DEFINE_I440FX_MACHINE(4, 1);
 static void xenfv_machine_4_2_options(MachineClass *m)
 {
     pc_i440fx_machine_4_2_options(m);
+    m->post_init = NULL;
     m->desc = "Xen Fully-virtualized PC";
     m->max_cpus = HVM_MAX_VCPUS;
     m->default_machine_opts = "accel=xen,suppress-vmdesc=on";
