@@ -1061,6 +1061,7 @@ static void machine_class_init(ObjectClass *oc, const void *data)
     /* Default 128 MB as guest ram size */
     mc->default_ram_size = 128 * MiB;
     mc->rom_file_has_mr = true;
+    mc->smp_props.arch_id_topo_level = CPU_TOPOLOGY_LEVEL_INVALID;
     /*
      * SMBIOS 3.1.0 7.18.5 Memory Device — Extended Size
      * use max possible value that could be encoded into
@@ -1694,6 +1695,11 @@ void machine_run_board_init(MachineState *machine, const char *mem_path, Error *
                                    "on", true);
         object_register_sugar_prop(TYPE_VIRTIO_DEVICE, "iommu_platform",
                                    "on", false);
+    }
+
+    if (machine_class->smp_props.topo_tree_supported &&
+        !machine_create_topo_tree(machine, errp)) {
+        return;
     }
 
     accel_init_interfaces(ACCEL_GET_CLASS(machine->accelerator));
