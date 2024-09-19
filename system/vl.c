@@ -1213,8 +1213,9 @@ static int device_help_func(void *opaque, QemuOpts *opts, Error **errp)
 static int device_init_func(void *opaque, QemuOpts *opts, Error **errp)
 {
     DeviceState *dev;
+    long *category = opaque;
 
-    dev = qdev_device_add(opts, NULL, errp);
+    dev = qdev_device_add(opts, category, errp);
     if (!dev && *errp) {
         error_report_err(*errp);
         return -1;
@@ -2720,6 +2721,35 @@ static void qemu_init_displays(void)
     }
 }
 
+static void qemu_add_devices(long *category)
+{
+    DeviceOption *opt, *next_opt;
+
+    qemu_opts_foreach(qemu_find_opts("device"),
+                      device_init_func, category, &error_fatal);
+    QTAILQ_FOREACH_SAFE(opt, &device_opts, next, next_opt) {
+        DeviceState *dev;
+
+        loc_push_restore(&opt->loc);
+        dev = qdev_device_add_from_qdict(opt->opts, category,
+                                         true, &error_fatal);
+        if (dev) {
+            object_unref(OBJECT(dev));
+            QTAILQ_REMOVE(&device_opts, opt, next);
+            qobject_unref(opt->opts);
+            g_free(opt);
+        }
+        loc_pop(&opt->loc);
+    }
+}
+
+static void qemu_add_cli_devices_early(void)
+{
+    long category = DEVICE_CATEGORY_CPU_DEF;
+
+    qemu_add_devices(&category);
+}
+
 static void qemu_init_board(void)
 {
     MachineClass *machine_class = MACHINE_GET_CLASS(current_machine);
@@ -2729,6 +2759,9 @@ static void qemu_init_board(void)
 
     /* From here on we enter MACHINE_PHASE_INITIALIZED.  */
     machine_run_board_init(current_machine, mem_path, &error_fatal);
+
+    /* Create CPU topology device if any. */
+    qemu_add_cli_devices_early();
 
     if (machine_class->auto_create_sdcard) {
         bool ambigous;
@@ -2750,8 +2783,6 @@ static void qemu_init_board(void)
 
 static void qemu_create_cli_devices(void)
 {
-    DeviceOption *opt;
-
     audio_model_init();
 
     qemu_opts_foreach(qemu_find_opts("fw_cfg"),
@@ -2763,16 +2794,7 @@ static void qemu_create_cli_devices(void)
     }
 
     /* init generic devices */
-    qemu_opts_foreach(qemu_find_opts("device"),
-                      device_init_func, NULL, &error_fatal);
-    QTAILQ_FOREACH(opt, &device_opts, next) {
-        QObject *ret_data = NULL;
-
-        loc_push_restore(&opt->loc);
-        qmp_device_add(opt->opts, &ret_data, &error_fatal);
-        assert(ret_data == NULL); /* error_fatal aborts */
-        loc_pop(&opt->loc);
-    }
+    qemu_add_devices(NULL);
 }
 
 static bool qemu_machine_creation_done(Error **errp)
