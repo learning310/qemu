@@ -73,7 +73,8 @@ static void cpu_core_instance_init(Object *obj)
      * in this case since it isn't used afterwards.
      */
     if (current_machine) {
-        core->nr_threads = current_machine->smp.threads;
+        core->nr_threads = get_max_topo_by_level(current_machine,
+                                                 CPU_TOPOLOGY_LEVEL_THREAD);
     }
 }
 
@@ -104,3 +105,53 @@ static void cpu_core_register_types(void)
 }
 
 type_init(cpu_core_register_types)
+
+static CPUTopoState *cpu_topo_get_parent(CPUTopoState *topo)
+{
+    DeviceState *dev = DEVICE(topo);
+
+    if (topo->parent) {
+        return topo->parent;
+    }
+
+    if (dev->parent_bus && dev->parent_bus->parent &&
+        object_dynamic_cast(OBJECT(dev->parent_bus->parent), TYPE_CPU_TOPO)) {
+        return CPU_TOPO(dev->parent_bus->parent);
+    }
+
+    return NULL;
+}
+
+static int cpu_core_sum_threads_cb(DeviceState *dev, void *opaque)
+{
+    int *nr_threads = opaque;
+
+    if (object_dynamic_cast(OBJECT(dev), TYPE_CPU_CORE)) {
+        *nr_threads += CPU_CORE(dev)->nr_threads;
+        return 1;
+    }
+
+    return 0;
+}
+
+int cpu_topo_get_nr_threads(CPUTopoState *topo, CpuTopologyLevel level)
+{
+    CPUTopoState *cur = topo;
+    int nr_threads = 0;
+
+    if (level == CPU_TOPOLOGY_LEVEL_THREAD) {
+        return 1;
+    }
+
+    while (cur && GET_CPU_TOPO_LEVEL(cur) < level) {
+        cur = cpu_topo_get_parent(cur);
+    }
+
+    if (!cur || GET_CPU_TOPO_LEVEL(cur) != level) {
+        return 0;
+    }
+
+    qdev_walk_children(DEVICE(cur), cpu_core_sum_threads_cb,
+                       NULL, NULL, NULL, &nr_threads);
+    return nr_threads;
+}

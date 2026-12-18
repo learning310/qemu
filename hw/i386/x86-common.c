@@ -38,6 +38,7 @@
 
 #include "hw/core/irq.h"
 #include "hw/core/loader.h"
+#include "hw/cpu/core.h"
 #include "multiboot.h"
 #include "elf.h"
 #include "standard-headers/asm-x86/bootparam.h"
@@ -526,6 +527,17 @@ void x86_cpu_pre_plug(HotplugHandler *hotplug_dev,
         return;
     }
     cpu->thread_id = topo_ids.smt_id;
+
+    if (dev->parent_bus && dev->parent_bus->parent &&
+        object_dynamic_cast(OBJECT(dev->parent_bus->parent), TYPE_CPU_CORE)) {
+        CPUCore *core = CPU_CORE(dev->parent_bus->parent);
+
+        if (cpu->thread_id >= core->nr_threads) {
+            error_setg(errp, "Invalid CPU thread-id: %u must be in range 0:%d",
+                       cpu->thread_id, core->nr_threads - 1);
+            return;
+        }
+    }
 
     /*
     * kvm_enabled() must go first to ensure that kvm_* references are

@@ -48,6 +48,7 @@
 #include "system/whpx.h"
 #include "hw/core/boards.h"
 #include "hw/core/hw-error.h"
+#include "hw/cpu/core.h"
 #include "trace.h"
 
 #ifdef CONFIG_LINUX
@@ -712,8 +713,14 @@ const AccelOpsClass *cpus_get_accel(void)
 void qemu_init_vcpu(CPUState *cpu)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
+    BusState *parent_bus = DEVICE(cpu)->parent_bus;
 
-    cpu->nr_threads = get_max_topo_by_level(ms, CPU_TOPOLOGY_LEVEL_THREAD);
+    if (parent_bus && parent_bus->parent &&
+        object_dynamic_cast(OBJECT(parent_bus->parent), TYPE_CPU_CORE)) {
+        cpu->nr_threads = CPU_CORE(parent_bus->parent)->nr_threads;
+    } else {
+        cpu->nr_threads = get_max_topo_by_level(ms, CPU_TOPOLOGY_LEVEL_THREAD);
+    }
     cpu->stopped = true;
     cpu->random_seed = qemu_guest_random_seed_thread_part1();
 

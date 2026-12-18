@@ -39,6 +39,7 @@ struct X86CPUCoreClass {
     /*< public >*/
     DeviceRealize parent_realize;
     X86CoreType core_type;
+    bool smt_supported;
 };
 
 struct X86CPUCore {

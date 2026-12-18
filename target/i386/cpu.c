@@ -382,14 +382,23 @@ static void encode_cache_cpuid4(CPUCacheInfo *cache,
            (cache->complex_indexing ? CACHE_COMPLEX_IDX : 0);
 }
 
-static uint32_t num_threads_by_topo_level(X86CPUTopoInfo *topo_info,
+static uint32_t num_threads_by_topo_level(CPUState *cs,
+                                          X86CPUTopoInfo *topo_info,
                                           enum CpuTopologyLevel topo_level)
 {
+#ifndef CONFIG_USER_ONLY
+    int nr_threads = cpu_topo_get_nr_threads(CPU_TOPO(cs), topo_level);
+
+    if (nr_threads > 0) {
+        return nr_threads;
+    }
+#endif
+
     switch (topo_level) {
     case CPU_TOPOLOGY_LEVEL_THREAD:
         return 1;
     case CPU_TOPOLOGY_LEVEL_CORE:
-        return topo_info->threads_per_core;
+        return cs->nr_threads;
     case CPU_TOPOLOGY_LEVEL_MODULE:
         return x86_threads_per_module(topo_info);
     case CPU_TOPOLOGY_LEVEL_DIE:
@@ -464,7 +473,7 @@ static void encode_topo_cpuid1f(CPUX86State *env, uint32_t count,
         next_level = find_next_bit(env->avail_cpu_topo,
                                    CPU_TOPOLOGY_LEVEL_SOCKET,
                                    level + 1);
-        num_threads_next_level = num_threads_by_topo_level(topo_info,
+        num_threads_next_level = num_threads_by_topo_level(CPU(cpu), topo_info,
                                                            next_level);
         offset_next_level = apicid_offset_by_topo_level(topo_info,
                                                         next_level);
@@ -8626,7 +8635,8 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
     X86CPUTopoInfo *topo_info = &env->topo_info;
     uint32_t threads_per_pkg;
 
-    threads_per_pkg = x86_threads_per_pkg(topo_info);
+    threads_per_pkg = num_threads_by_topo_level(cs, topo_info,
+                                                CPU_TOPOLOGY_LEVEL_SOCKET);
 
     /* Calculate & apply limits for different index ranges */
     if (index >= 0xC0000000) {
@@ -8852,7 +8862,7 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         switch (count) {
         case 0:
             *eax = apicid_core_offset(topo_info);
-            *ebx = topo_info->threads_per_core;
+            *ebx = cs->nr_threads;
             *ecx |= CPUID_B_ECX_TOPO_LEVEL_SMT << 8;
             break;
         case 1:

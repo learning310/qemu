@@ -58,6 +58,15 @@ static void cpu_slot_device_realize(DeviceListener *listener,
 
     if (dev->parent_bus) {
         max_children = slot->stat.entries[GET_CPU_TOPO_LEVEL(topo)].max_limit;
+        if (GET_CPU_TOPO_LEVEL(topo) == CPU_TOPOLOGY_LEVEL_THREAD &&
+            dev->parent_bus->parent &&
+            object_dynamic_cast(OBJECT(dev->parent_bus->parent),
+                                TYPE_CPU_CORE)) {
+            int core_threads = CPU_CORE(dev->parent_bus->parent)->nr_threads;
+            if (core_threads > 0 && core_threads < max_children) {
+                max_children = core_threads;
+            }
+        }
         if (dev->parent_bus->num_children == max_children) {
             qbus_mark_full(dev->parent_bus);
         }

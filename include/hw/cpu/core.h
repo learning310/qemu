@@ -31,4 +31,6 @@ struct CPUCore {
 
 #define CPU_CORE_PROP_CORE_ID "core-id"
 
+int cpu_topo_get_nr_threads(CPUTopoState *topo, CpuTopologyLevel level);
+
 #endif
