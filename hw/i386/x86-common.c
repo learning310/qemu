@@ -75,6 +75,13 @@ void x86_cpus_init(X86MachineState *x86ms, int default_cpu_version)
 
     x86_cpu_set_default_version(default_cpu_version);
 
+    possible_cpus = mc->possible_cpu_arch_ids(ms);
+    if (ms->smp.cpus > possible_cpus->len) {
+        error_report("Invalid SMP CPUs %d: exceeds available CPU slots (%d)",
+                     ms->smp.cpus, possible_cpus->len);
+        exit(EXIT_FAILURE);
+    }
+
     /*
      * Calculates the limit to CPU APIC ID values
      *
@@ -83,8 +90,13 @@ void x86_cpus_init(X86MachineState *x86ms, int default_cpu_version)
      *
      * This is used for FW_CFG_MAX_CPUS. See comments on fw_cfg_arch_create().
      */
-    x86ms->apic_id_limit = x86_cpu_apic_id_from_index(x86ms,
-                                                      ms->smp.max_cpus - 1) + 1;
+    if (ms->hybrid_cpu) {
+        x86ms->apic_id_limit =
+            possible_cpus->cpus[possible_cpus->len - 1].arch_id + 1;
+    } else {
+        x86ms->apic_id_limit =
+            x86_cpu_apic_id_from_index(x86ms, ms->smp.max_cpus - 1) + 1;
+    }
 
     /*
      * Can we support APIC ID 255 or higher?  With KVM, that requires
@@ -109,7 +121,6 @@ void x86_cpus_init(X86MachineState *x86ms, int default_cpu_version)
         apic_set_max_apic_id(x86ms->apic_id_limit);
     }
 
-    possible_cpus = mc->possible_cpu_arch_ids(ms);
     for (i = 0; i < ms->smp.cpus; i++) {
         x86_cpu_new(x86ms, possible_cpus->cpus[i].arch_id, &error_fatal);
     }
@@ -436,6 +447,10 @@ void x86_cpu_pre_plug(HotplugHandler *hotplug_dev,
 
     cs = CPU(cpu);
     cs->cpu_index = idx;
+    cpu->env.core_type = cpu_slot->core_type;
+    cpu->env.is_hybrid = X86_MACHINE(ms)->is_hybrid;
+    memcpy(cpu->env.topo_threads, cpu_slot->topo_threads,
+           sizeof(cpu->env.topo_threads));
 
     numa_cpu_pre_plug(cpu_slot, dev, errp);
 }
