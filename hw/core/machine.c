@@ -952,6 +952,125 @@ static void machine_set_smp_cache(Object *obj, Visitor *v, const char *name,
     qapi_free_SmpCachePropertiesList(caches);
 }
 
+bool machine_set_hybrid_cpu_groups(MachineState *ms, GPtrArray *groups,
+                                   Error **errp)
+{
+    MachineClass *mc = MACHINE_GET_CLASS(ms);
+    guint i;
+
+    if (!mc->smp_props.hybrid_supported) {
+        error_setg(errp, "hybrid-cpu is not supported by this machine");
+        return false;
+    }
+
+    if (ms->possible_cpus) {
+        error_setg(errp, "hybrid-cpu cannot be changed after CPU slots "
+                   "have been initialized");
+        return false;
+    }
+
+    if (!groups || !groups->len) {
+        error_setg(errp, "hybrid-cpu requires at least one core group");
+        return false;
+    }
+
+    for (i = 0; i < groups->len; i++) {
+        const HybridCoreGroup *grp = g_ptr_array_index(groups, i);
+
+        if (!grp->core_id) {
+            error_setg(errp, "hybrid-cpu requires at least one core-id");
+            return false;
+        }
+        if (grp->has_threads && grp->threads < 1) {
+            error_setg(errp, "Invalid hybrid-cpu threads: %" PRId64
+                       " (must be >= 1)", grp->threads);
+            return false;
+        }
+    }
+
+    if (ms->hybrid_cpu) {
+        g_ptr_array_unref(ms->hybrid_cpu);
+    }
+    ms->hybrid_cpu = groups;
+    return true;
+}
+
+bool machine_finalize_hybrid_cpu(MachineState *ms, Error **errp)
+{
+    MachineClass *mc = MACHINE_GET_CLASS(ms);
+    unsigned int explicit_maxcpus = ms->smp.max_cpus;
+    unsigned int actual_slots;
+    uint64_t grid_cpus;
+
+    if (!ms->hybrid_cpu) {
+        return true;
+    }
+
+    g_assert(mc->build_hybrid_cpu_slots);
+    if (!mc->build_hybrid_cpu_slots(ms, errp)) {
+        return false;
+    }
+
+    g_assert(ms->possible_cpus && ms->possible_cpus->len > 0);
+    actual_slots = ms->possible_cpus->len;
+
+    grid_cpus = (uint64_t)ms->smp.drawers * ms->smp.books *
+                ms->smp.sockets * ms->smp.dies * ms->smp.clusters *
+                ms->smp.modules * ms->smp.cores * ms->smp.threads;
+
+    if (actual_slots > mc->max_cpus) {
+        error_setg(errp, "Invalid hybrid-cpu configuration: %u CPU slots "
+                   "exceed max CPUs (%u) supported by machine '%s'",
+                   actual_slots, mc->max_cpus, mc->name);
+        return false;
+    }
+
+    if (ms->smp.cpus == 0) {
+        ms->smp.cpus = actual_slots;
+    }
+    if (ms->smp.cpus < mc->min_cpus) {
+        error_setg(errp, "Invalid SMP CPUs %u. The min CPUs "
+                   "supported by machine '%s' is %u",
+                   ms->smp.cpus, mc->name, mc->min_cpus);
+        return false;
+    }
+    if (ms->smp.cpus > actual_slots) {
+        error_setg(errp, "Invalid SMP CPUs %u: exceeds available "
+                   "hybrid-cpu slots (%u)",
+                   ms->smp.cpus, actual_slots);
+        return false;
+    }
+
+    if (explicit_maxcpus > 0 &&
+        explicit_maxcpus != actual_slots &&
+        explicit_maxcpus != grid_cpus) {
+        error_setg(errp, "Invalid SMP maxcpus %u: must match hybrid-cpu "
+                   "slots (%u) or topology grid (%" PRIu64 ")",
+                   explicit_maxcpus, actual_slots, grid_cpus);
+        return false;
+    }
+
+    /*
+     * Align ms->smp.max_cpus with actual possible_cpus slots so all
+     * consumers agree on the real maximum CPU count while the other
+     * ms->smp dimensions retain the APIC ID stride grid.
+     */
+    ms->smp.max_cpus = actual_slots;
+    return true;
+}
+
+void machine_set_hybrid_cpu_types(MachineState *ms)
+{
+    int i;
+
+    if (!ms->hybrid_cpu || !ms->possible_cpus) {
+        return;
+    }
+    for (i = 0; i < ms->possible_cpus->len; i++) {
+        ms->possible_cpus->cpus[i].type = ms->cpu_type;
+    }
+}
+
 static void machine_get_boot(Object *obj, Visitor *v, const char *name,
                             void *opaque, Error **errp)
 {
@@ -1307,6 +1426,9 @@ static void machine_finalize(Object *obj)
     g_free(ms->device_memory);
     g_free(ms->nvdimms_state);
     g_free(ms->numa_state);
+    if (ms->hybrid_cpu) {
+        g_ptr_array_unref(ms->hybrid_cpu);
+    }
     g_free(ms->audiodev);
 }
 

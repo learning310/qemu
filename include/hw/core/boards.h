@@ -53,6 +53,10 @@ void machine_parse_smp_config(MachineState *ms,
 bool machine_parse_smp_cache(MachineState *ms,
                              const SmpCachePropertiesList *caches,
                              Error **errp);
+bool machine_set_hybrid_cpu_groups(MachineState *ms, GPtrArray *groups,
+                                   Error **errp);
+bool machine_finalize_hybrid_cpu(MachineState *ms, Error **errp);
+void machine_set_hybrid_cpu_types(MachineState *ms);
 unsigned int machine_topo_get_cores_per_socket(const MachineState *ms);
 unsigned int machine_topo_get_threads_per_socket(const MachineState *ms);
 CpuTopologyLevel machine_get_cache_topo_level(const MachineState *ms,
@@ -135,12 +139,18 @@ MemoryRegion *machine_consume_memdev(MachineState *machine,
  * @cpu - pointer to corresponding CPU object if it's present on NULL otherwise
  * @type - QOM class name of possible @cpu object
  * @props - CPU object properties, initialized by board
+ * @core_type - hybrid core type for this CPU slot (generic contract)
+ * @topo_threads - precomputed actual logical thread count at each topology
+ *                 level containing this slot (0 means unset / use legacy);
+ *                 shared across architecture CPUID and generic SMBIOS reporting
  * #vcpus_count - number of threads provided by @cpu object
  */
 typedef struct CPUArchId {
     uint64_t arch_id;
     int64_t vcpus_count;
     CpuInstanceProperties props;
+    CpuCoreType core_type;
+    uint32_t topo_threads[CPU_TOPOLOGY_LEVEL__MAX];
     CPUState *cpu;
     const char *type;
 } CPUArchId;
@@ -169,6 +179,8 @@ typedef struct {
  *                    supported by the machine
  * @has_caches - whether cache properties are explicitly specified in the
  *               user provided smp-cache configuration
+ * @hybrid_supported - whether hybrid CPU topology configuration is supported
+ *                     by the machine
  */
 typedef struct {
     bool prefer_sockets;
@@ -180,6 +192,7 @@ typedef struct {
     bool modules_supported;
     bool cache_supported[CACHE_LEVEL_AND_TYPE__MAX];
     bool has_caches;
+    bool hybrid_supported;
 } SMPCompatProps;
 
 /**
@@ -329,6 +342,7 @@ struct MachineClass {
     CpuInstanceProperties (*cpu_index_to_instance_props)(MachineState *machine,
                                                          unsigned cpu_index);
     const CPUArchIdList *(*possible_cpu_arch_ids)(MachineState *machine);
+    bool (*build_hybrid_cpu_slots)(MachineState *ms, Error **errp);
     int64_t (*get_default_cpu_node_id)(const MachineState *ms, int idx);
     uint64_t smbios_memory_device_size;
     bool (*create_default_memdev)(MachineState *ms, const char *path,
@@ -445,6 +459,7 @@ struct MachineState {
     CPUArchIdList *possible_cpus;
     CpuTopology smp;
     SmpCache smp_cache;
+    GPtrArray *hybrid_cpu;
     struct NVDIMMState *nvdimms_state;
     struct NumaState *numa_state;
     bool acpi_spcr_enabled;
