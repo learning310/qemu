@@ -1850,6 +1850,83 @@ static bool hybrid_cpu_needed(void *opaque)
            env->topo_threads[CPU_TOPOLOGY_LEVEL_CORE] != 0;
 }
 
+static bool load_hybrid_cache_entry_equal(QEMUFile *f, void *pv, size_t size,
+                                          const VMStateField *field,
+                                          Error **errp)
+{
+    CPUCacheInfo *expected = pv;
+    uint32_t in_size, in_sets, in_share_level;
+    uint16_t in_line_size;
+    uint8_t in_assoc, in_partitions;
+
+    qemu_get_be32s(f, &in_size);
+    qemu_get_be16s(f, &in_line_size);
+    qemu_get_8s(f, &in_assoc);
+    qemu_get_8s(f, &in_partitions);
+    qemu_get_be32s(f, &in_sets);
+    qemu_get_be32s(f, &in_share_level);
+
+    if (in_share_level >= CPU_TOPOLOGY_LEVEL__MAX) {
+        error_setg(errp, "invalid hybrid cache share-level value: %u",
+                   in_share_level);
+        return false;
+    }
+    if (expected->size == in_size &&
+        expected->line_size == in_line_size &&
+        expected->associativity == in_assoc &&
+        expected->partitions == in_partitions &&
+        expected->sets == in_sets &&
+        (uint32_t)expected->share_level == in_share_level) {
+        return true;
+    }
+
+    error_setg(errp, "hybrid cache mismatch: L%u type=%d "
+               "target=(size=%u,line=%u,assoc=%u,part=%u,sets=%u,share=%s) "
+               "source=(size=%u,line=%u,assoc=%u,part=%u,sets=%u,share=%s)",
+               expected->level, expected->type,
+               expected->size, expected->line_size, expected->associativity,
+               expected->partitions, expected->sets,
+               CpuTopologyLevel_str(expected->share_level),
+               in_size, in_line_size, in_assoc,
+               in_partitions, in_sets,
+               CpuTopologyLevel_str(in_share_level));
+    return false;
+}
+
+static bool save_hybrid_cache_entry(QEMUFile *f, void *pv, size_t size,
+                                    const VMStateField *field,
+                                    JSONWriter *vmdesc, Error **errp)
+{
+    CPUCacheInfo *v = pv;
+    uint32_t share_level = (uint32_t)v->share_level;
+
+    qemu_put_be32s(f, &v->size);
+    qemu_put_be16s(f, &v->line_size);
+    qemu_put_8s(f, &v->associativity);
+    qemu_put_8s(f, &v->partitions);
+    qemu_put_be32s(f, &v->sets);
+    qemu_put_be32s(f, &share_level);
+    return true;
+}
+
+static const VMStateInfo vmstate_info_hybrid_cache_entry_equal = {
+    .name = "hybrid cache entry equal",
+    .load = load_hybrid_cache_entry_equal,
+    .save = save_hybrid_cache_entry,
+};
+
+static const VMStateDescription vmstate_hybrid_cache = {
+    .name = "cpu/hybrid/cache",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = hybrid_cpu_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_ARRAY(env.cache_info_data, X86CPU, CACHE_LEVEL_AND_TYPE__MAX,
+                      0, vmstate_info_hybrid_cache_entry_equal, CPUCacheInfo),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_hybrid_cpu = {
     .name = "cpu/hybrid",
     .version_id = 1,
@@ -1863,6 +1940,10 @@ static const VMStateDescription vmstate_hybrid_cpu = {
         VMSTATE_ARRAY(env.topo_threads, X86CPU, CPU_TOPOLOGY_LEVEL__MAX, 0,
                       vmstate_info_uint32_equal, uint32_t),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_hybrid_cache,
+        NULL
     }
 };
 
