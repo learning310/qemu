@@ -379,9 +379,14 @@ static void encode_cache_cpuid4(CPUCacheInfo *cache,
            (cache->complex_indexing ? CACHE_COMPLEX_IDX : 0);
 }
 
-static uint32_t num_threads_by_topo_level(X86CPUTopoInfo *topo_info,
+static uint32_t num_threads_by_topo_level(CPUX86State *env,
+                                          X86CPUTopoInfo *topo_info,
                                           enum CpuTopologyLevel topo_level)
 {
+    if (env->topo_threads[topo_level] > 0) {
+        return env->topo_threads[topo_level];
+    }
+
     switch (topo_level) {
     case CPU_TOPOLOGY_LEVEL_THREAD:
         return 1;
@@ -461,7 +466,7 @@ static void encode_topo_cpuid1f(CPUX86State *env, uint32_t count,
         next_level = find_next_bit(env->avail_cpu_topo,
                                    CPU_TOPOLOGY_LEVEL_SOCKET,
                                    level + 1);
-        num_threads_next_level = num_threads_by_topo_level(topo_info,
+        num_threads_next_level = num_threads_by_topo_level(env, topo_info,
                                                            next_level);
         offset_next_level = apicid_offset_by_topo_level(topo_info,
                                                         next_level);
@@ -586,7 +591,11 @@ static void encode_topo_cpuid8000001e(X86CPU *cpu, X86CPUTopoInfo *topo_info,
      *  NOTE: CoreId is already part of apic_id. Just use it. We can
      *  use all the 8 bits to represent the core_id here.
      */
-    *ebx = ((topo_info->threads_per_core - 1) << 8) | (topo_ids.core_id & 0xFF);
+    uint32_t threads_per_core =
+        num_threads_by_topo_level(&cpu->env, topo_info,
+                                  CPU_TOPOLOGY_LEVEL_CORE);
+
+    *ebx = ((threads_per_core - 1) << 8) | (topo_ids.core_id & 0xFF);
 
     /*
      * CPUID_Fn8000001E_ECX [Node Identifiers] (NodeId)
@@ -852,6 +861,10 @@ static const CPUCaches legacy_intel_cache_info = {
 /* CPUID Leaf 0x1E constants: */
 #define INTEL_AMX_TMUL_MAX_K           0x10
 #define INTEL_AMX_TMUL_MAX_N           0x40
+
+/* CPUID Leaf 0x1A constants: */
+#define INTEL_HYBRID_TYPE_ATOM         0x20
+#define INTEL_HYBRID_TYPE_CORE         0x40
 
 void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
                               uint32_t vendor2, uint32_t vendor3)
@@ -8619,7 +8632,8 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
     X86CPUTopoInfo *topo_info = &env->topo_info;
     uint32_t threads_per_pkg;
 
-    threads_per_pkg = x86_threads_per_pkg(topo_info);
+    threads_per_pkg = num_threads_by_topo_level(env, topo_info,
+                                                CPU_TOPOLOGY_LEVEL_SOCKET);
 
     /* Calculate & apply limits for different index ranges */
     if (index >= 0xC0000000) {
@@ -8792,6 +8806,11 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
                 *ecx |= CPUID_7_0_ECX_OSPKE;
             }
             *edx = env->features[FEAT_7_0_EDX]; /* Feature flags */
+
+            if (env->core_type != CPU_CORE_TYPE_DEFAULT &&
+                (IS_INTEL_CPU(env) || !cpu->vendor_cpuid_only)) {
+                *edx |= CPUID_7_0_EDX_HYBRID;
+            }
         } else if (count == 1) {
             *eax = env->features[FEAT_7_1_EAX];
             *ecx = env->features[FEAT_7_1_ECX];
@@ -8840,7 +8859,8 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         switch (count) {
         case 0:
             *eax = apicid_core_offset(topo_info);
-            *ebx = topo_info->threads_per_core;
+            *ebx = num_threads_by_topo_level(env, topo_info,
+                                             CPU_TOPOLOGY_LEVEL_CORE);
             *ecx |= CPUID_B_ECX_TOPO_LEVEL_SMT << 8;
             break;
         case 1:
@@ -8980,6 +9000,31 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         }
         break;
     }
+    case 0x1A:
+        /* Hybrid Information Enumeration */
+        *eax = 0;
+        *ebx = 0;
+        *ecx = 0;
+        *edx = 0;
+        if (env->core_type != CPU_CORE_TYPE_DEFAULT &&
+            (IS_INTEL_CPU(env) || !cpu->vendor_cpuid_only)) {
+            /*
+             * CPUID.1AH:EAX.[bits 23-0] indicates "native model ID of the
+             * core". Since this field currently is useless for software,
+             * no need to emulate.
+             */
+            switch (env->core_type) {
+            case CPU_CORE_TYPE_INTEL_ATOM:
+                *eax = INTEL_HYBRID_TYPE_ATOM << 24;
+                break;
+            case CPU_CORE_TYPE_INTEL_CORE:
+                *eax = INTEL_HYBRID_TYPE_CORE << 24;
+                break;
+            default:
+                g_assert_not_reached();
+            }
+        }
+        break;
     case 0x1C: /* Last Branch Records Information Leaf */
         *eax = 0;
         *ebx = 0;
@@ -9828,6 +9873,14 @@ void x86_cpu_expand_features(X86CPU *cpu, Error **errp)
     }
 
     /*
+     * Intel CPU topology with hybrid cores requires CPUID.1AH.
+     */
+    if (env->core_type != CPU_CORE_TYPE_DEFAULT &&
+        (IS_INTEL_CPU(env) || !cpu->vendor_cpuid_only)) {
+        x86_cpu_adjust_level(cpu, &env->cpuid_min_level, 0x1A);
+    }
+
+    /*
      * Intel CPU topology with multi-dies support requires CPUID[0x1F].
      * For AMD Rome/Milan, cpuid level is 0x10, and guest OS should detect
      * extended toplogy by leaf 0xB. Only adjust it for Intel CPU, unless
@@ -10513,6 +10566,7 @@ static void x86_cpu_initfn(Object *obj)
     CPUX86State *env = &cpu->env;
 
     x86_cpu_init_default_topo(cpu);
+    env->core_type = CPU_CORE_TYPE_DEFAULT;
 
     object_property_add(obj, "feature-words", "X86CPUFeatureWordInfo",
                         x86_cpu_get_feature_words,
