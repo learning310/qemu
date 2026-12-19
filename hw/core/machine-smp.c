@@ -162,10 +162,53 @@ void machine_parse_smp_config(MachineState *ms,
     drawers = drawers > 0 ? drawers : 1;
 
     /* compute missing values based on the provided ones */
-    if (cpus == 0 && maxcpus == 0) {
+    if ((cpus == 0 && maxcpus == 0) || (ms->hybrid_cpu && maxcpus == 0)) {
         sockets = sockets > 0 ? sockets : 1;
         cores = cores > 0 ? cores : 1;
         threads = threads > 0 ? threads : 1;
+    } else if (ms->hybrid_cpu) {
+        unsigned int denom;
+
+        /*
+         * In hybrid mode, explicit maxcpus may match either the actual slot
+         * count (not necessarily a multiple of the stride grid) or the full
+         * grid.  Only infer an omitted dimension when maxcpus divides evenly;
+         * otherwise default it to 1 and let machine_finalize_hybrid_cpu()
+         * validate against the built slots.
+         */
+        if (mc->smp_props.prefer_sockets) {
+            if (sockets == 0) {
+                cores = cores > 0 ? cores : 1;
+                threads = threads > 0 ? threads : 1;
+                denom = drawers * books * dies * clusters *
+                        modules * cores * threads;
+                sockets = (maxcpus % denom == 0) ? maxcpus / denom : 1;
+            } else if (cores == 0) {
+                threads = threads > 0 ? threads : 1;
+                denom = drawers * books * sockets * dies *
+                        clusters * modules * threads;
+                cores = (maxcpus % denom == 0) ? maxcpus / denom : 1;
+            }
+        } else {
+            if (cores == 0) {
+                sockets = sockets > 0 ? sockets : 1;
+                threads = threads > 0 ? threads : 1;
+                denom = drawers * books * sockets * dies *
+                        clusters * modules * threads;
+                cores = (maxcpus % denom == 0) ? maxcpus / denom : 1;
+            } else if (sockets == 0) {
+                threads = threads > 0 ? threads : 1;
+                denom = drawers * books * dies * clusters *
+                        modules * cores * threads;
+                sockets = (maxcpus % denom == 0) ? maxcpus / denom : 1;
+            }
+        }
+
+        if (threads == 0) {
+            denom = drawers * books * sockets * dies *
+                    clusters * modules * cores;
+            threads = (maxcpus % denom == 0) ? maxcpus / denom : 1;
+        }
     } else {
         maxcpus = maxcpus > 0 ? maxcpus : cpus;
 
@@ -209,8 +252,10 @@ void machine_parse_smp_config(MachineState *ms,
 
     total_cpus = drawers * books * sockets * dies *
                  clusters * modules * cores * threads;
-    maxcpus = maxcpus > 0 ? maxcpus : total_cpus;
-    cpus = cpus > 0 ? cpus : maxcpus;
+    if (!ms->hybrid_cpu) {
+        maxcpus = maxcpus > 0 ? maxcpus : total_cpus;
+        cpus = cpus > 0 ? cpus : maxcpus;
+    }
 
     ms->smp.cpus = cpus;
     ms->smp.drawers = drawers;
@@ -224,6 +269,17 @@ void machine_parse_smp_config(MachineState *ms,
     ms->smp.max_cpus = maxcpus;
 
     mc->smp_props.has_clusters = config->has_clusters;
+
+    if (ms->hybrid_cpu) {
+        if (maxcpus > 0 && maxcpus < cpus) {
+            g_autofree char *topo_msg = cpu_hierarchy_to_string(ms);
+            error_setg(errp, "Invalid CPU topology: "
+                       "maxcpus must be equal to or greater than smp: "
+                       "%s, maxcpus (%u) < smp_cpus (%u)",
+                       topo_msg, maxcpus, cpus);
+        }
+        return;
+    }
 
     /* sanity-check of the computed topology */
     if (total_cpus != maxcpus) {
