@@ -428,30 +428,32 @@ static void encode_topo_cpuid1f(CPUX86State *env, uint32_t count,
     unsigned long level, base_level, next_level;
     uint32_t num_threads_next_level, offset_next_level;
 
-    assert(count <= CPU_TOPOLOGY_LEVEL_SOCKET);
-
-    /*
-     * Find the No.(count + 1) topology level in avail_cpu_topo bitmap.
-     * The search starts from bit 0 (CPU_TOPOLOGY_LEVEL_THREAD).
-     */
-    level = CPU_TOPOLOGY_LEVEL_THREAD;
-    base_level = level;
-    for (int i = 0; i <= count; i++) {
-        level = find_next_bit(env->avail_cpu_topo,
-                              CPU_TOPOLOGY_LEVEL_SOCKET,
-                              base_level);
-
+    if (count > CPU_TOPOLOGY_LEVEL_SOCKET) {
+        level = CPU_TOPOLOGY_LEVEL_INVALID;
+    } else {
         /*
-         * CPUID[0x1f] doesn't explicitly encode the package level,
-         * and it just encodes the invalid level (all fields are 0)
-         * into the last subleaf of 0x1f.
+         * Find the No.(count + 1) topology level in avail_cpu_topo bitmap.
+         * The search starts from bit 0 (CPU_TOPOLOGY_LEVEL_THREAD).
          */
-        if (level == CPU_TOPOLOGY_LEVEL_SOCKET) {
-            level = CPU_TOPOLOGY_LEVEL_INVALID;
-            break;
+        level = CPU_TOPOLOGY_LEVEL_THREAD;
+        base_level = level;
+        for (int i = 0; i <= count; i++) {
+            level = find_next_bit(env->avail_cpu_topo,
+                                  CPU_TOPOLOGY_LEVEL_SOCKET,
+                                  base_level);
+
+            /*
+             * CPUID[0x1f] doesn't explicitly encode the package level,
+             * and it just encodes the invalid level (all fields are 0)
+             * into the last subleaf of 0x1f.
+             */
+            if (level == CPU_TOPOLOGY_LEVEL_SOCKET) {
+                level = CPU_TOPOLOGY_LEVEL_INVALID;
+                break;
+            }
+            /* Search the next level. */
+            base_level = level + 1;
         }
-        /* Search the next level. */
-        base_level = level + 1;
     }
 
     if (level == CPU_TOPOLOGY_LEVEL_INVALID) {
