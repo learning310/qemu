@@ -519,6 +519,125 @@ bool machine_check_smp_cache(const MachineState *ms, Error **errp)
     return true;
 }
 
+bool machine_has_hybrid_caches(const MachineState *ms)
+{
+    int ct, c;
+
+    for (ct = 0; ct < CPU_CORE_TYPE__MAX; ct++) {
+        for (c = 0; c < CACHE_LEVEL_AND_TYPE__MAX; c++) {
+            if (ms->hybrid_caches[ct][c]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool machine_set_hybrid_caches(MachineState *ms, GPtrArray *caches,
+                               Error **errp)
+{
+    MachineClass *mc = MACHINE_GET_CLASS(ms);
+    bool seen[CPU_CORE_TYPE__MAX][CACHE_LEVEL_AND_TYPE__MAX] = {};
+    guint i;
+
+    if (!mc->smp_props.hybrid_supported) {
+        error_setg(errp, "hybrid-cache is not supported by this machine");
+        return false;
+    }
+
+    if (ms->possible_cpus) {
+        error_setg(errp, "hybrid-cache cannot be changed after CPU slots "
+                   "have been initialized");
+        return false;
+    }
+
+    if (!caches || !caches->len) {
+        error_setg(errp, "hybrid-cache requires at least one cache override");
+        return false;
+    }
+
+    for (i = 0; i < caches->len; i++) {
+        const HybridCacheProperties *prop = g_ptr_array_index(caches, i);
+        bool has_topo_override = prop->has_topology &&
+                                 prop->topology != CPU_TOPOLOGY_LEVEL_DEFAULT;
+        bool has_geom_override = prop->has_size || prop->has_line_size ||
+                                 prop->has_associativity ||
+                                 prop->has_partitions || prop->has_sets;
+
+        if (seen[prop->core_type][prop->cache] ||
+            ms->hybrid_caches[prop->core_type][prop->cache]) {
+            error_setg(errp, "Duplicate hybrid-cache entry for core-type '%s' "
+                       "and cache '%s'",
+                       CpuCoreType_str(prop->core_type),
+                       CacheLevelAndType_str(prop->cache));
+            return false;
+        }
+
+        if (!has_topo_override && !has_geom_override) {
+            error_setg(errp, "hybrid-cache entry for core-type '%s' and "
+                       "cache '%s' must specify at least one parameter",
+                       CpuCoreType_str(prop->core_type),
+                       CacheLevelAndType_str(prop->cache));
+            return false;
+        }
+
+        if (has_topo_override) {
+            if (!mc->smp_props.cache_supported[prop->cache]) {
+                error_setg(errp,
+                           "%s cache topology not supported by this machine",
+                           CacheLevelAndType_str(prop->cache));
+                return false;
+            }
+            if (prop->topology == CPU_TOPOLOGY_LEVEL_THREAD) {
+                error_setg(errp,
+                           "%s level cache not supported by this machine",
+                           CpuTopologyLevel_str(prop->topology));
+                return false;
+            }
+            if (!machine_check_topo_support(ms, prop->topology, errp)) {
+                return false;
+            }
+        }
+
+        if (prop->has_size && (prop->size == 0 || prop->size > UINT32_MAX)) {
+            error_setg(errp, "Invalid hybrid-cache size: %" PRIu64
+                       " (must be in range 1:%u)", prop->size, UINT32_MAX);
+            return false;
+        }
+        if (prop->has_line_size &&
+            (prop->line_size == 0 || prop->line_size > 4096)) {
+            error_setg(errp, "Invalid hybrid-cache line-size: %u "
+                       "(must be in range 1:4096)", prop->line_size);
+            return false;
+        }
+        if (prop->has_associativity && prop->associativity == 0) {
+            error_setg(errp, "Invalid hybrid-cache associativity: 0 "
+                       "(must be >= 1)");
+            return false;
+        }
+        if (prop->has_partitions && prop->partitions == 0) {
+            error_setg(errp, "Invalid hybrid-cache partitions: 0 "
+                       "(must be >= 1)");
+            return false;
+        }
+        if (prop->has_sets && prop->sets == 0) {
+            error_setg(errp, "Invalid hybrid-cache sets: 0 (must be >= 1)");
+            return false;
+        }
+
+        seen[prop->core_type][prop->cache] = true;
+    }
+
+    for (i = 0; i < caches->len; i++) {
+        HybridCacheProperties *prop = g_ptr_array_index(caches, i);
+
+        ms->hybrid_caches[prop->core_type][prop->cache] = prop;
+        g_ptr_array_index(caches, i) = NULL;
+    }
+    g_ptr_array_unref(caches);
+    return true;
+}
+
 /*
  * This function assumes L3 and L2 have unified cache and L1 is split L1d and
  * L1i.

@@ -1008,6 +1008,10 @@ bool machine_finalize_hybrid_cpu(MachineState *ms, Error **errp)
     uint64_t grid_cpus;
 
     if (!ms->hybrid_cpu) {
+        if (machine_has_hybrid_caches(ms)) {
+            error_setg(errp, "hybrid-cache requires -hybrid-cpu");
+            return false;
+        }
         return true;
     }
 
@@ -1053,6 +1057,30 @@ bool machine_finalize_hybrid_cpu(MachineState *ms, Error **errp)
                    "slots (%u) or topology grid (%" PRIu64 ")",
                    explicit_maxcpus, actual_slots, grid_cpus);
         return false;
+    }
+
+    if (machine_has_hybrid_caches(ms)) {
+        bool present[CPU_CORE_TYPE__MAX] = {};
+
+        for (int i = 0; i < ms->possible_cpus->len; i++) {
+            present[ms->possible_cpus->cpus[i].core_type] = true;
+        }
+        for (int ct = 0; ct < CPU_CORE_TYPE__MAX; ct++) {
+            bool has_cache = false;
+
+            for (int c = 0; c < CACHE_LEVEL_AND_TYPE__MAX; c++) {
+                if (ms->hybrid_caches[ct][c]) {
+                    has_cache = true;
+                    break;
+                }
+            }
+            if (has_cache && !present[ct]) {
+                error_setg(errp, "Invalid hybrid-cache configuration: "
+                           "no hybrid-cpu slots exist for core-type '%s'",
+                           CpuCoreType_str(ct));
+                return false;
+            }
+        }
     }
 
     /*
@@ -1433,6 +1461,11 @@ static void machine_finalize(Object *obj)
     g_free(ms->numa_state);
     if (ms->hybrid_cpu) {
         g_ptr_array_unref(ms->hybrid_cpu);
+    }
+    for (int ct = 0; ct < CPU_CORE_TYPE__MAX; ct++) {
+        for (int c = 0; c < CACHE_LEVEL_AND_TYPE__MAX; c++) {
+            qapi_free_HybridCacheProperties(ms->hybrid_caches[ct][c]);
+        }
     }
     g_free(ms->audiodev);
 }
