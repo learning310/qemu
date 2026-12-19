@@ -98,6 +98,205 @@ static int64_t x86_get_default_cpu_node_id(const MachineState *ms, int idx)
    return topo_ids.pkg_id % ms->numa_state->num_nodes;
 }
 
+static int x86_hybrid_slot_cmp(const void *a, const void *b)
+{
+    const CPUArchId *slot_a = a;
+    const CPUArchId *slot_b = b;
+
+    return (slot_a->arch_id > slot_b->arch_id) -
+           (slot_a->arch_id < slot_b->arch_id);
+}
+
+static bool x86_hybrid_same_container(const CPUArchId *a, const CPUArchId *b,
+                                      CpuTopologyLevel level)
+{
+    if (a->props.socket_id != b->props.socket_id) {
+        return false;
+    }
+    if (level == CPU_TOPOLOGY_LEVEL_SOCKET) {
+        return true;
+    }
+    if (a->props.die_id != b->props.die_id) {
+        return false;
+    }
+    if (level == CPU_TOPOLOGY_LEVEL_DIE) {
+        return true;
+    }
+    return a->props.module_id == b->props.module_id;
+}
+
+static void x86_fill_hybrid_level_counts(CPUArchId *cpus, int len,
+                                         CpuTopologyLevel level)
+{
+    int start = 0;
+
+    while (start < len) {
+        int end = start + 1;
+
+        while (end < len &&
+               x86_hybrid_same_container(&cpus[start], &cpus[end], level)) {
+            end++;
+        }
+        for (int i = start; i < end; i++) {
+            cpus[i].topo_threads[level] = end - start;
+        }
+        start = end;
+    }
+}
+
+static bool x86_build_hybrid_cpu_slots(MachineState *ms, Error **errp)
+{
+    X86MachineState *x86ms = X86_MACHINE(ms);
+    X86CPUTopoInfo topo_info;
+    g_autoptr(GArray) slots = g_array_new(false, true, sizeof(CPUArchId));
+    CpuCoreType first_non_default = CPU_CORE_TYPE_DEFAULT;
+    bool is_hybrid = false;
+    guint g;
+    int i;
+
+    init_topo_info(&topo_info, x86ms);
+
+    for (g = 0; g < ms->hybrid_cpu->len; g++) {
+        const HybridCoreGroup *grp = g_ptr_array_index(ms->hybrid_cpu, g);
+        const uint16List *cid;
+        int64_t socket_id = grp->has_socket_id ? grp->socket_id : 0;
+        int64_t die_id = grp->has_die_id ? grp->die_id : 0;
+        int64_t module_id = grp->has_module_id ? grp->module_id : 0;
+        int64_t threads;
+
+        if (socket_id < 0 || socket_id >= ms->smp.sockets) {
+            error_setg(errp, "Invalid hybrid-cpu socket-id: %" PRId64
+                       " (must be in range 0:%u)",
+                       socket_id, ms->smp.sockets - 1);
+            return false;
+        }
+        if (die_id < 0 || die_id >= ms->smp.dies) {
+            error_setg(errp, "Invalid hybrid-cpu die-id: %" PRId64
+                       " (must be in range 0:%u)",
+                       die_id, ms->smp.dies - 1);
+            return false;
+        }
+        if (module_id < 0 || module_id >= ms->smp.modules) {
+            error_setg(errp, "Invalid hybrid-cpu module-id: %" PRId64
+                       " (must be in range 0:%u)",
+                       module_id, ms->smp.modules - 1);
+            return false;
+        }
+
+        if (grp->has_threads) {
+            threads = grp->threads;
+        } else if (grp->core_type == CPU_CORE_TYPE_INTEL_ATOM) {
+            threads = 1;
+        } else {
+            threads = ms->smp.threads;
+        }
+
+        if (threads < 1 || threads > ms->smp.threads) {
+            error_setg(errp, "Invalid hybrid-cpu threads: %" PRId64
+                       " (must be in range 1:%u)",
+                       threads, ms->smp.threads);
+            return false;
+        }
+
+        for (cid = grp->core_id; cid; cid = cid->next) {
+            int64_t core_id = cid->value;
+
+            if (core_id >= ms->smp.cores) {
+                error_setg(errp, "Invalid hybrid-cpu core-id: %" PRId64
+                           " (must be in range 0:%u)",
+                           core_id, ms->smp.cores - 1);
+                return false;
+            }
+            for (int64_t t = 0; t < threads; t++) {
+                X86CPUTopoIDs topo_ids = {
+                    .pkg_id = socket_id,
+                    .die_id = die_id,
+                    .module_id = module_id,
+                    .core_id = core_id,
+                    .smt_id = t,
+                };
+                CPUArchId slot = {
+                    .type = ms->cpu_type,
+                    .vcpus_count = 1,
+                    .arch_id = x86_apicid_from_topo_ids(&topo_info, &topo_ids),
+                    .core_type = grp->core_type,
+                };
+
+                slot.topo_threads[CPU_TOPOLOGY_LEVEL_THREAD] = 1;
+                slot.topo_threads[CPU_TOPOLOGY_LEVEL_CORE] = threads;
+                slot.props.has_socket_id = true;
+                slot.props.socket_id = topo_ids.pkg_id;
+                if (ms->smp.dies > 1) {
+                    slot.props.has_die_id = true;
+                }
+                slot.props.die_id = topo_ids.die_id;
+                if (ms->smp.modules > 1) {
+                    slot.props.has_module_id = true;
+                }
+                slot.props.module_id = topo_ids.module_id;
+                slot.props.has_core_id = true;
+                slot.props.core_id = topo_ids.core_id;
+                slot.props.has_thread_id = true;
+                slot.props.thread_id = topo_ids.smt_id;
+
+                g_array_append_val(slots, slot);
+            }
+        }
+    }
+
+    g_assert(slots->len > 0);
+    qsort(slots->data, slots->len, sizeof(CPUArchId), x86_hybrid_slot_cmp);
+
+    for (i = 1; i < slots->len; i++) {
+        const CPUArchId *prev = &g_array_index(slots, CPUArchId, i - 1);
+        const CPUArchId *curr = &g_array_index(slots, CPUArchId, i);
+
+        if (prev->arch_id == curr->arch_id) {
+            error_setg(errp, "Duplicate hybrid-cpu slot [socket: %" PRId64
+                       ", die: %" PRId64 ", module: %" PRId64
+                       ", core: %" PRId64 ", thread: %" PRId64 "]",
+                       curr->props.socket_id, curr->props.die_id,
+                       curr->props.module_id, curr->props.core_id,
+                       curr->props.thread_id);
+            return false;
+        }
+    }
+
+    /*
+     * Slots are sorted by APIC ID (pkg > die > module > core > thread), so
+     * every socket, die, and module occupies a contiguous range.
+     */
+    x86_fill_hybrid_level_counts((CPUArchId *)slots->data, slots->len,
+                                 CPU_TOPOLOGY_LEVEL_MODULE);
+    x86_fill_hybrid_level_counts((CPUArchId *)slots->data, slots->len,
+                                 CPU_TOPOLOGY_LEVEL_DIE);
+    x86_fill_hybrid_level_counts((CPUArchId *)slots->data, slots->len,
+                                 CPU_TOPOLOGY_LEVEL_SOCKET);
+
+    ms->possible_cpus = g_malloc0(sizeof(CPUArchIdList) +
+                                  sizeof(CPUArchId) * slots->len);
+    ms->possible_cpus->len = slots->len;
+    memcpy(ms->possible_cpus->cpus, slots->data,
+           sizeof(CPUArchId) * slots->len);
+
+    for (i = 0; i < ms->possible_cpus->len; i++) {
+        CpuCoreType ct = ms->possible_cpus->cpus[i].core_type;
+
+        if (ct == CPU_CORE_TYPE_DEFAULT) {
+            continue;
+        }
+        if (first_non_default == CPU_CORE_TYPE_DEFAULT) {
+            first_non_default = ct;
+        } else if (ct != first_non_default) {
+            is_hybrid = true;
+            break;
+        }
+    }
+    x86ms->is_hybrid = is_hybrid;
+
+    return true;
+}
+
 static const CPUArchIdList *x86_possible_cpu_arch_ids(MachineState *ms)
 {
     X86MachineState *x86ms = X86_MACHINE(ms);
@@ -114,11 +313,14 @@ static const CPUArchIdList *x86_possible_cpu_arch_ids(MachineState *ms)
         return ms->possible_cpus;
     }
 
+    /* Hybrid CPU slots are built eagerly by machine_finalize_hybrid_cpu(). */
+    assert(!ms->hybrid_cpu);
+
+    init_topo_info(&topo_info, x86ms);
+
     ms->possible_cpus = g_malloc0(sizeof(CPUArchIdList) +
                                   sizeof(CPUArchId) * max_cpus);
     ms->possible_cpus->len = max_cpus;
-
-    init_topo_info(&topo_info, x86ms);
 
     for (i = 0; i < ms->possible_cpus->len; i++) {
         X86CPUTopoIDs topo_ids;
@@ -388,6 +590,8 @@ static void x86_machine_class_init(ObjectClass *oc, const void *data)
     mc->cpu_index_to_instance_props = x86_cpu_index_to_props;
     mc->get_default_cpu_node_id = x86_get_default_cpu_node_id;
     mc->possible_cpu_arch_ids = x86_possible_cpu_arch_ids;
+    mc->build_hybrid_cpu_slots = x86_build_hybrid_cpu_slots;
+    mc->smp_props.hybrid_supported = true;
     mc->kvm_type = x86_kvm_type;
     nc->nmi_monitor_handler = x86_nmi;
 
