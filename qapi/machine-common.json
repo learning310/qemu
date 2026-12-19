@@ -164,3 +164,45 @@
     'core-id': ['uint16'],
     '*threads': 'int',
     'core-type': 'CpuCoreType' } }
+
+##
+# @HybridCacheProperties:
+#
+# Per-core-type cache parameter overrides for hybrid CPU topologies.
+# Omitted fields inherit values from the CPU model (and, for
+# @topology, from `-machine smp-cache` if specified).
+#
+# @core-type: core type to which this cache override applies.
+#
+# @cache: cache level and type to override.
+#
+# @topology: cache sharing topology level.  Must be supported by the
+#     machine and cannot be @thread.
+#
+# @size: cache size in bytes (accepts QEMU size suffixes such as
+#     ``32K``, ``48K``, ``2M``).  When @sets is omitted, @sets is
+#     derived from @size, @line-size, @partitions, and @associativity.
+#
+# @line-size: cache line size in bytes.
+#
+# @associativity: number of ways of associativity.  Fully-associative
+#     caches are not supported (@associativity must be less than
+#     @sets).
+#
+# @partitions: number of physical line partitions.
+#
+# @sets: number of cache sets.  When @size is omitted, @size is
+#     derived from @line-size, @partitions, @associativity, and @sets.
+#
+# Since: 11.1
+##
+{ 'struct': 'HybridCacheProperties',
+  'data': {
+    'core-type': 'CpuCoreType',
+    'cache': 'CacheLevelAndType',
+    '*topology': 'CpuTopologyLevel',
+    '*size': 'size',
+    '*line-size': 'uint16',
+    '*associativity': 'uint8',
+    '*partitions': 'uint8',
+    '*sets': 'uint32' } }

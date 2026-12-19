@@ -1008,6 +1008,10 @@ bool machine_finalize_hybrid_cpu(MachineState *ms, Error **errp)
     uint64_t grid_cpus;
 
     if (!ms->hybrid_cpu) {
+        if (machine_has_hybrid_caches(ms)) {
+            error_setg(errp, "hybrid-cache requires -hybrid-cpu");
+            return false;
+        }
         return true;
     }
 
@@ -1433,6 +1437,11 @@ static void machine_finalize(Object *obj)
     g_free(ms->numa_state);
     if (ms->hybrid_cpu) {
         g_ptr_array_unref(ms->hybrid_cpu);
+    }
+    for (int ct = 0; ct < CPU_CORE_TYPE__MAX; ct++) {
+        for (int c = 0; c < CACHE_LEVEL_AND_TYPE__MAX; c++) {
+            qapi_free_HybridCacheProperties(ms->hybrid_caches[ct][c]);
+        }
     }
     g_free(ms->audiodev);
 }

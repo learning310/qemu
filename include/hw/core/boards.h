@@ -55,6 +55,9 @@ bool machine_parse_smp_cache(MachineState *ms,
                              Error **errp);
 bool machine_set_hybrid_cpu_groups(MachineState *ms, GPtrArray *groups,
                                    Error **errp);
+bool machine_has_hybrid_caches(const MachineState *ms);
+bool machine_set_hybrid_caches(MachineState *ms, GPtrArray *caches,
+                               Error **errp);
 bool machine_finalize_hybrid_cpu(MachineState *ms, Error **errp);
 void machine_set_hybrid_cpu_types(MachineState *ms);
 unsigned int machine_topo_get_cores_per_socket(const MachineState *ms);
@@ -464,6 +467,8 @@ struct MachineState {
     CpuTopology smp;
     SmpCache smp_cache;
     GPtrArray *hybrid_cpu;
+    HybridCacheProperties
+        *hybrid_caches[CPU_CORE_TYPE__MAX][CACHE_LEVEL_AND_TYPE__MAX];
     struct NVDIMMState *nvdimms_state;
     struct NumaState *numa_state;
     bool acpi_spcr_enabled;
