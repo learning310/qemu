@@ -319,6 +319,7 @@ static int cpu_pre_load(void *opaque)
     X86CPU *cpu = opaque;
 
     cpu->hybrid_state_loaded = false;
+    cpu->hybrid_cache_loaded = false;
     return 0;
 }
 
@@ -1901,14 +1902,185 @@ static bool hybrid_cpu_needed(void *opaque)
            env->topo_threads[CPU_TOPOLOGY_LEVEL_CORE] != 0;
 }
 
+#define HYBRID_TOPO_LEVEL_WIRE_DEFAULT  0
+#define HYBRID_TOPO_LEVEL_WIRE_THREAD   1
+#define HYBRID_TOPO_LEVEL_WIRE_CORE     2
+#define HYBRID_TOPO_LEVEL_WIRE_MODULE   3
+#define HYBRID_TOPO_LEVEL_WIRE_CLUSTER  4
+#define HYBRID_TOPO_LEVEL_WIRE_DIE      5
+#define HYBRID_TOPO_LEVEL_WIRE_SOCKET   6
+#define HYBRID_TOPO_LEVEL_WIRE_BOOK     7
+#define HYBRID_TOPO_LEVEL_WIRE_DRAWER   8
+
+static uint32_t hybrid_topo_level_to_wire(CpuTopologyLevel level)
+{
+    switch (level) {
+    case CPU_TOPOLOGY_LEVEL_DEFAULT:
+        return HYBRID_TOPO_LEVEL_WIRE_DEFAULT;
+    case CPU_TOPOLOGY_LEVEL_THREAD:
+        return HYBRID_TOPO_LEVEL_WIRE_THREAD;
+    case CPU_TOPOLOGY_LEVEL_CORE:
+        return HYBRID_TOPO_LEVEL_WIRE_CORE;
+    case CPU_TOPOLOGY_LEVEL_MODULE:
+        return HYBRID_TOPO_LEVEL_WIRE_MODULE;
+    case CPU_TOPOLOGY_LEVEL_CLUSTER:
+        return HYBRID_TOPO_LEVEL_WIRE_CLUSTER;
+    case CPU_TOPOLOGY_LEVEL_DIE:
+        return HYBRID_TOPO_LEVEL_WIRE_DIE;
+    case CPU_TOPOLOGY_LEVEL_SOCKET:
+        return HYBRID_TOPO_LEVEL_WIRE_SOCKET;
+    case CPU_TOPOLOGY_LEVEL_BOOK:
+        return HYBRID_TOPO_LEVEL_WIRE_BOOK;
+    case CPU_TOPOLOGY_LEVEL_DRAWER:
+        return HYBRID_TOPO_LEVEL_WIRE_DRAWER;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static bool hybrid_topo_level_from_wire(uint32_t wire, CpuTopologyLevel *out)
+{
+    switch (wire) {
+    case HYBRID_TOPO_LEVEL_WIRE_DEFAULT:
+        *out = CPU_TOPOLOGY_LEVEL_DEFAULT;
+        return true;
+    case HYBRID_TOPO_LEVEL_WIRE_THREAD:
+        *out = CPU_TOPOLOGY_LEVEL_THREAD;
+        return true;
+    case HYBRID_TOPO_LEVEL_WIRE_CORE:
+        *out = CPU_TOPOLOGY_LEVEL_CORE;
+        return true;
+    case HYBRID_TOPO_LEVEL_WIRE_MODULE:
+        *out = CPU_TOPOLOGY_LEVEL_MODULE;
+        return true;
+    case HYBRID_TOPO_LEVEL_WIRE_CLUSTER:
+        *out = CPU_TOPOLOGY_LEVEL_CLUSTER;
+        return true;
+    case HYBRID_TOPO_LEVEL_WIRE_DIE:
+        *out = CPU_TOPOLOGY_LEVEL_DIE;
+        return true;
+    case HYBRID_TOPO_LEVEL_WIRE_SOCKET:
+        *out = CPU_TOPOLOGY_LEVEL_SOCKET;
+        return true;
+    case HYBRID_TOPO_LEVEL_WIRE_BOOK:
+        *out = CPU_TOPOLOGY_LEVEL_BOOK;
+        return true;
+    case HYBRID_TOPO_LEVEL_WIRE_DRAWER:
+        *out = CPU_TOPOLOGY_LEVEL_DRAWER;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool load_hybrid_cache_entry_equal(QEMUFile *f, void *pv, size_t size,
+                                          const VMStateField *field,
+                                          Error **errp)
+{
+    CPUCacheInfo *expected = pv;
+    CpuTopologyLevel in_share_level;
+    uint32_t in_size, in_sets, in_share_wire;
+    uint16_t in_line_size;
+    uint8_t in_assoc, in_partitions;
+
+    qemu_get_be32s(f, &in_size);
+    qemu_get_be16s(f, &in_line_size);
+    qemu_get_8s(f, &in_assoc);
+    qemu_get_8s(f, &in_partitions);
+    qemu_get_be32s(f, &in_sets);
+    qemu_get_be32s(f, &in_share_wire);
+
+    if (!hybrid_topo_level_from_wire(in_share_wire, &in_share_level)) {
+        error_setg(errp, "invalid hybrid cache share-level value: %u",
+                   in_share_wire);
+        return false;
+    }
+    if (expected->size == in_size &&
+        expected->line_size == in_line_size &&
+        expected->associativity == in_assoc &&
+        expected->partitions == in_partitions &&
+        expected->sets == in_sets &&
+        expected->share_level == in_share_level) {
+        return true;
+    }
+
+    error_setg(errp, "hybrid cache mismatch: L%u type=%d "
+               "target=(size=%u,line=%u,assoc=%u,part=%u,sets=%u,share=%s) "
+               "source=(size=%u,line=%u,assoc=%u,part=%u,sets=%u,share=%s)",
+               expected->level, expected->type,
+               expected->size, expected->line_size, expected->associativity,
+               expected->partitions, expected->sets,
+               CpuTopologyLevel_str(expected->share_level),
+               in_size, in_line_size, in_assoc,
+               in_partitions, in_sets,
+               CpuTopologyLevel_str(in_share_level));
+    return false;
+}
+
+static bool save_hybrid_cache_entry(QEMUFile *f, void *pv, size_t size,
+                                    const VMStateField *field,
+                                    JSONWriter *vmdesc, Error **errp)
+{
+    CPUCacheInfo *v = pv;
+    uint32_t share_wire = hybrid_topo_level_to_wire(v->share_level);
+
+    qemu_put_be32s(f, &v->size);
+    qemu_put_be16s(f, &v->line_size);
+    qemu_put_8s(f, &v->associativity);
+    qemu_put_8s(f, &v->partitions);
+    qemu_put_be32s(f, &v->sets);
+    qemu_put_be32s(f, &share_wire);
+    return true;
+}
+
+static const VMStateInfo vmstate_info_hybrid_cache_entry_equal = {
+    .name = "hybrid cache entry equal",
+    .load = load_hybrid_cache_entry_equal,
+    .save = save_hybrid_cache_entry,
+};
+
+static int hybrid_cache_post_load(void *opaque, int version_id)
+{
+    X86CPU *cpu = opaque;
+
+    cpu->hybrid_cache_loaded = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_hybrid_cache = {
+    .name = "cpu/hybrid/cache",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = hybrid_cpu_needed,
+    .post_load = hybrid_cache_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SINGLE(env.cache_info_data[CACHE_LEVEL_AND_TYPE_L1D],
+                       X86CPU, 0, vmstate_info_hybrid_cache_entry_equal,
+                       CPUCacheInfo),
+        VMSTATE_SINGLE(env.cache_info_data[CACHE_LEVEL_AND_TYPE_L1I],
+                       X86CPU, 0, vmstate_info_hybrid_cache_entry_equal,
+                       CPUCacheInfo),
+        VMSTATE_SINGLE(env.cache_info_data[CACHE_LEVEL_AND_TYPE_L2],
+                       X86CPU, 0, vmstate_info_hybrid_cache_entry_equal,
+                       CPUCacheInfo),
+        VMSTATE_SINGLE(env.cache_info_data[CACHE_LEVEL_AND_TYPE_L3],
+                       X86CPU, 0, vmstate_info_hybrid_cache_entry_equal,
+                       CPUCacheInfo),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static int hybrid_cpu_post_load(void *opaque, int version_id)
 {
     X86CPU *cpu = opaque;
 
+    if (hybrid_cpu_needed(cpu) && !cpu->hybrid_cache_loaded) {
+        error_report("hybrid cache state missing from migration stream");
+        return -EINVAL;
+    }
     cpu->hybrid_state_loaded = true;
     return 0;
 }
-
 static const VMStateDescription vmstate_hybrid_cpu = {
     .name = "cpu/hybrid",
     .version_id = 1,
@@ -1931,6 +2103,10 @@ static const VMStateDescription vmstate_hybrid_cpu = {
         VMSTATE_SINGLE(env.topo_threads[CPU_TOPOLOGY_LEVEL_SOCKET], X86CPU, 0,
                        vmstate_info_uint32_equal, uint32_t),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_hybrid_cache,
+        NULL
     }
 };
 

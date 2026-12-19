@@ -2528,6 +2528,7 @@ struct ArchCPU {
 
     /* Transient migration tracking for required hybrid subsections. */
     bool hybrid_state_loaded;
+    bool hybrid_cache_loaded;
 };
 
 typedef struct X86CPUModel X86CPUModel;
