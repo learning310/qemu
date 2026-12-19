@@ -740,6 +740,11 @@ HotpluggableCPUList *machine_query_hotpluggable_cpus(MachineState *machine)
         if (cpu) {
             cpu_item->qom_path = object_get_canonical_path(OBJECT(cpu));
         }
+        if (machine->possible_cpus->cpus[i].core_type !=
+            CPU_CORE_TYPE_DEFAULT) {
+            cpu_item->has_core_type = true;
+            cpu_item->core_type = machine->possible_cpus->cpus[i].core_type;
+        }
         QAPI_LIST_PREPEND(head, cpu_item);
     }
     return head;
@@ -952,6 +957,71 @@ static void machine_set_smp_cache(Object *obj, Visitor *v, const char *name,
     qapi_free_SmpCachePropertiesList(caches);
 }
 
+static void machine_get_hybrid_cpu(Object *obj, Visitor *v, const char *name,
+                                   void *opaque, Error **errp)
+{
+    MachineState *ms = MACHINE(obj);
+
+    visit_type_HybridCoreGroupList(v, name, &ms->hybrid_cpu, errp);
+}
+
+bool machine_set_hybrid_cpu_groups(MachineState *ms,
+                                   HybridCoreGroupList *groups,
+                                   Error **errp)
+{
+    MachineClass *mc = MACHINE_GET_CLASS(ms);
+    const HybridCoreGroupList *node;
+
+    if (!mc->smp_props.hybrid_supported) {
+        error_setg(errp, "hybrid-cpu is not supported by this machine");
+        return false;
+    }
+
+    if (ms->possible_cpus) {
+        error_setg(errp, "hybrid-cpu cannot be changed after CPU slots "
+                   "have been initialized");
+        return false;
+    }
+
+    if (!groups) {
+        error_setg(errp, "hybrid-cpu requires at least one core group");
+        return false;
+    }
+
+    for (node = groups; node; node = node->next) {
+        const HybridCoreGroup *grp = node->value;
+
+        if (!grp->core_id) {
+            error_setg(errp, "hybrid-cpu requires at least one core-id");
+            return false;
+        }
+        if (grp->has_threads && grp->threads < 1) {
+            error_setg(errp, "Invalid hybrid-cpu threads: %" PRId64
+                       " (must be >= 1)", grp->threads);
+            return false;
+        }
+    }
+
+    qapi_free_HybridCoreGroupList(ms->hybrid_cpu);
+    ms->hybrid_cpu = groups;
+    return true;
+}
+
+static void machine_set_hybrid_cpu(Object *obj, Visitor *v, const char *name,
+                                   void *opaque, Error **errp)
+{
+    MachineState *ms = MACHINE(obj);
+    HybridCoreGroupList *groups = NULL;
+
+    if (!visit_type_HybridCoreGroupList(v, name, &groups, errp)) {
+        return;
+    }
+
+    if (!machine_set_hybrid_cpu_groups(ms, groups, errp)) {
+        qapi_free_HybridCoreGroupList(groups);
+    }
+}
+
 static void machine_get_boot(Object *obj, Visitor *v, const char *name,
                             void *opaque, Error **errp)
 {
@@ -1124,6 +1194,11 @@ static void machine_class_init(ObjectClass *oc, const void *data)
         machine_get_smp_cache, machine_set_smp_cache, NULL, NULL);
     object_class_property_set_description(oc, "smp-cache",
         "Cache properties list for SMP machine");
+
+    object_class_property_add(oc, "hybrid-cpu", "HybridCoreGroupWrapper",
+        machine_get_hybrid_cpu, machine_set_hybrid_cpu, NULL, NULL);
+    object_class_property_set_description(oc, "hybrid-cpu",
+        "Hybrid CPU core groups defining per-slot core type and thread count");
 
     object_class_property_add(oc, "phandle-start", "int",
         machine_get_phandle_start, machine_set_phandle_start,
@@ -1307,6 +1382,7 @@ static void machine_finalize(Object *obj)
     g_free(ms->device_memory);
     g_free(ms->nvdimms_state);
     g_free(ms->numa_state);
+    qapi_free_HybridCoreGroupList(ms->hybrid_cpu);
     g_free(ms->audiodev);
 }
 

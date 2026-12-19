@@ -337,6 +337,21 @@ SRST
 
 ERST
 
+DEF("hybrid-cpu", HAS_ARG, QEMU_OPTION_hybrid_cpu,
+    "-hybrid-cpu [socket-id=n][,die-id=n][,module-id=n],core-id=n[-m]\n"
+    "                [,core-id=...][,threads=n],core-type=default|intel-core|intel-atom\n"
+    "                define a hybrid CPU core group (repeatable)\n",
+    QEMU_ARCH_ALL)
+SRST
+``-hybrid-cpu [socket-id=n][,die-id=n][,module-id=n],core-id=n[-m][,core-id=...][,threads=n],core-type=default|intel-core|intel-atom``
+    Define a group of cores sharing the same core type and thread count
+    within a socket/die/module container.  Can be repeated to build
+    hybrid topologies.  ``core-id`` accepts a single index, an inclusive
+    range (``0-3``), or repeated ``core-id=`` entries.  ``socket-id``,
+    ``die-id``, and ``module-id`` default to ``0``; ``threads`` defaults
+    to ``1`` for ``intel-atom`` and ``-smp threads`` otherwise.
+ERST
+
 DEF("smp", HAS_ARG, QEMU_OPTION_smp,
     "-smp [[cpus=]n][,maxcpus=maxcpus][,drawers=drawers][,books=books][,sockets=sockets]\n"
     "               [,dies=dies][,clusters=clusters][,modules=modules][,cores=cores]\n"

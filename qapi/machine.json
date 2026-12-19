@@ -997,6 +997,8 @@
 # @qom-path: link to existing CPU object if CPU is present or omitted
 #     if CPU is not present.
 #
+# @core-type: core type for hybrid CPU slots (since 11.1).
+#
 # .. note:: Management should be prepared to pass through additional
 #    properties with `device_add`.
 #
@@ -1006,7 +1008,8 @@
   'data': { 'type': 'str',
             'vcpus-count': 'int',
             'props': 'CpuInstanceProperties',
-            '*qom-path': 'str'
+            '*qom-path': 'str',
+            '*core-type': 'CpuCoreType'
           }
 }
 
