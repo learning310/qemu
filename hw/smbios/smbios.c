@@ -716,8 +716,8 @@ static void smbios_build_type_4_table(MachineState *ms, unsigned instance,
     SMBIOS_TABLE_SET_STR(4, asset_tag_number_str, type4.asset);
     SMBIOS_TABLE_SET_STR(4, part_number_str, type4.part);
 
-    threads_per_socket = machine_topo_get_threads_per_socket(ms);
-    cores_per_socket = machine_topo_get_cores_per_socket(ms);
+    machine_topo_get_socket_counts(ms, instance,
+                                   &cores_per_socket, &threads_per_socket);
 
     t->core_count = (cores_per_socket > 255) ? 0xFF : cores_per_socket;
     t->core_enabled = t->core_count;
