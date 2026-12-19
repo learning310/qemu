@@ -887,6 +887,10 @@ static const CPUCaches legacy_intel_cache_info = {
 #define INTEL_AMX_TMUL_MAX_K           0x10
 #define INTEL_AMX_TMUL_MAX_N           0x40
 
+/* CPUID Leaf 0x1A constants: */
+#define INTEL_HYBRID_TYPE_ATOM         0x20
+#define INTEL_HYBRID_TYPE_CORE         0x40
+
 void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
                               uint32_t vendor2, uint32_t vendor3)
 {
@@ -1034,7 +1038,8 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
 #else
 #define CPUID_7_0_EDX_KERNEL_FEATURES 0
 #endif
-#define TCG_7_0_EDX_FEATURES (CPUID_7_0_EDX_FSRM | CPUID_7_0_EDX_KERNEL_FEATURES)
+#define TCG_7_0_EDX_FEATURES (CPUID_7_0_EDX_FSRM | CPUID_7_0_EDX_HYBRID | \
+                              CPUID_7_0_EDX_KERNEL_FEATURES)
 
 #define TCG_7_1_EAX_FEATURES (CPUID_7_1_EAX_FZRM | CPUID_7_1_EAX_FSRS | \
           CPUID_7_1_EAX_FSRC | CPUID_7_1_EAX_CMPCCXADD)
@@ -1260,7 +1265,7 @@ FeatureWordInfo feature_word_info[FEATURE_WORDS] = {
             NULL, NULL, "avx512-4vnniw", "avx512-4fmaps",
             "fsrm", NULL, NULL, NULL,
             "avx512-vp2intersect", NULL, "md-clear", NULL,
-            NULL, NULL, "serialize", NULL,
+            NULL, NULL, "serialize", "hybrid",
             "tsx-ldtrk", NULL, NULL /* pconfig */, "arch-lbr",
             "cet-ibt", NULL, "amx-bf16", "avx512-fp16",
             "amx-tile", "amx-int8", "spec-ctrl", "stibp",
@@ -1272,6 +1277,7 @@ FeatureWordInfo feature_word_info[FEATURE_WORDS] = {
             .reg = R_EDX,
         },
         .tcg_features = TCG_7_0_EDX_FEATURES,
+        .no_autoenable_flags = CPUID_7_0_EDX_HYBRID,
     },
     [FEAT_7_1_EAX] = {
         .type = CPUID_FEATURE_WORD,
@@ -9016,6 +9022,32 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         }
         break;
     }
+    case 0x1A:
+        /* Hybrid Information Enumeration */
+        *eax = 0;
+        *ebx = 0;
+        *ecx = 0;
+        *edx = 0;
+        if ((env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_HYBRID) &&
+            env->core_type != CPU_CORE_TYPE_DEFAULT &&
+            (IS_INTEL_CPU(env) || !cpu->vendor_cpuid_only)) {
+            /*
+             * CPUID.1AH:EAX.[bits 23-0] indicates "native model ID of the
+             * core". Since this field currently is useless for software,
+             * no need to emulate.
+             */
+            switch (env->core_type) {
+            case CPU_CORE_TYPE_INTEL_ATOM:
+                *eax = INTEL_HYBRID_TYPE_ATOM << 24;
+                break;
+            case CPU_CORE_TYPE_INTEL_CORE:
+                *eax = INTEL_HYBRID_TYPE_CORE << 24;
+                break;
+            default:
+                g_assert_not_reached();
+            }
+        }
+        break;
     case 0x1C: /* Last Branch Records Information Leaf */
         *eax = 0;
         *ebx = 0;
@@ -9793,6 +9825,12 @@ void x86_cpu_expand_features(X86CPU *cpu, Error **errp)
         }
     }
 
+    if (env->is_hybrid &&
+        !(env->user_features[FEAT_7_0_EDX] & CPUID_7_0_EDX_HYBRID) &&
+        (IS_INTEL_CPU(env) || !cpu->vendor_cpuid_only)) {
+        env->features[FEAT_7_0_EDX] |= CPUID_7_0_EDX_HYBRID;
+    }
+
     if (!cpu->enable_pmu) {
         /* PDCM is fixed1 bit for TDX */
         if (!cpu->pdcm_on_even_without_pmu && !is_tdx_vm()) {
@@ -9862,6 +9900,14 @@ void x86_cpu_expand_features(X86CPU *cpu, Error **errp)
     /* Intel Processor Trace requires CPUID[0x14] */
     if ((env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_INTEL_PT)) {
         x86_cpu_adjust_level(cpu, &cpu->env.cpuid_min_level, 0x14);
+    }
+
+    /*
+     * Intel CPU topology with hybrid cores requires CPUID.1AH.
+     */
+    if ((env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_HYBRID) &&
+        (IS_INTEL_CPU(env) || !cpu->vendor_cpuid_only)) {
+        x86_cpu_adjust_level(cpu, &env->cpuid_min_level, 0x1A);
     }
 
     /*
@@ -10148,6 +10194,14 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
 
     x86_cpu_expand_features(cpu, &local_err);
     if (local_err) {
+        goto out;
+    }
+
+    if ((env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_HYBRID) &&
+        (!env->is_hybrid || env->core_type == CPU_CORE_TYPE_DEFAULT)) {
+        error_setg(&local_err,
+                   "Cannot enable 'hybrid' CPU feature without a hybrid CPU "
+                   "topology and non-default core-type");
         goto out;
     }
 
@@ -10567,6 +10621,7 @@ static void x86_cpu_initfn(Object *obj)
     CPUX86State *env = &cpu->env;
 
     x86_cpu_init_default_topo(cpu);
+    env->core_type = CPU_CORE_TYPE_DEFAULT;
 
     object_property_add(obj, "feature-words", "X86CPUFeatureWordInfo",
                         x86_cpu_get_feature_words,
