@@ -2321,6 +2321,9 @@ typedef struct CPUArchState {
 
     /* Bitmap of available CPU topology levels for this CPU. */
     DECLARE_BITMAP(avail_cpu_topo, CPU_TOPOLOGY_LEVEL__MAX);
+
+    /* Precomputed actual logical thread counts per topology level. */
+    uint32_t topo_threads[CPU_TOPOLOGY_LEVEL__MAX];
 } CPUX86State;
 
 /**

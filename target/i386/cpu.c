@@ -328,9 +328,26 @@ static uint32_t apicid_offset_by_topo_level(X86CPUTopoInfo *topo_info,
     return 0;
 }
 
-static uint32_t max_thread_ids_for_cache(X86CPUTopoInfo *topo_info,
+static uint32_t num_threads_by_topo_level(CPUX86State *env,
+                                          X86CPUTopoInfo *topo_info,
+                                          enum CpuTopologyLevel topo_level);
+
+static uint32_t max_thread_ids_for_cache(CPUX86State *env,
+                                         X86CPUTopoInfo *topo_info,
                                          enum CpuTopologyLevel share_level)
 {
+    /*
+     * CPUID.04H/8000001DH encode the maximum number of addressable IDs
+     * sharing the cache (minus 1). Thread IDs inside a core are dense, so
+     * actual core thread counts are exact even for asymmetric SMT. Higher
+     * levels may contain sparse APIC ID gaps (e.g. absent SMT slots on
+     * E-cores), so keep the APIC ID stride span there to avoid shrinking
+     * the guest's cache-sharing mask.
+     */
+    if (share_level <= CPU_TOPOLOGY_LEVEL_CORE &&
+        env->topo_threads[share_level] > 0) {
+        return num_threads_by_topo_level(env, topo_info, share_level) - 1;
+    }
     return (1 << apicid_offset_by_topo_level(topo_info, share_level)) - 1;
 }
 
@@ -342,7 +359,8 @@ static uint32_t max_core_ids_in_package(X86CPUTopoInfo *topo_info)
 }
 
 /* Encode cache info for CPUID[4] */
-static void encode_cache_cpuid4(CPUCacheInfo *cache,
+static void encode_cache_cpuid4(CPUX86State *env,
+                                CPUCacheInfo *cache,
                                 X86CPUTopoInfo *topo_info,
                                 uint32_t *eax, uint32_t *ebx,
                                 uint32_t *ecx, uint32_t *edx)
@@ -360,7 +378,9 @@ static void encode_cache_cpuid4(CPUCacheInfo *cache,
            CACHE_LEVEL(cache->level) |
            (cache->self_init ? CACHE_SELF_INIT_LEVEL : 0) |
            (MIN(max_core_ids_in_package(topo_info), 63) << 26) |
-           (MIN(max_thread_ids_for_cache(topo_info, cache->share_level), 4095) << 14);
+           (MIN(max_thread_ids_for_cache(env, topo_info,
+                                         cache->share_level),
+                4095) << 14);
 
     assert(cache->line_size > 0);
     assert(cache->partitions > 0);
@@ -379,9 +399,14 @@ static void encode_cache_cpuid4(CPUCacheInfo *cache,
            (cache->complex_indexing ? CACHE_COMPLEX_IDX : 0);
 }
 
-static uint32_t num_threads_by_topo_level(X86CPUTopoInfo *topo_info,
+static uint32_t num_threads_by_topo_level(CPUX86State *env,
+                                          X86CPUTopoInfo *topo_info,
                                           enum CpuTopologyLevel topo_level)
 {
+    if (env->topo_threads[topo_level] > 0) {
+        return env->topo_threads[topo_level];
+    }
+
     switch (topo_level) {
     case CPU_TOPOLOGY_LEVEL_THREAD:
         return 1;
@@ -463,7 +488,7 @@ static void encode_topo_cpuid1f(CPUX86State *env, uint32_t count,
         next_level = find_next_bit(env->avail_cpu_topo,
                                    CPU_TOPOLOGY_LEVEL_SOCKET,
                                    level + 1);
-        num_threads_next_level = num_threads_by_topo_level(topo_info,
+        num_threads_next_level = num_threads_by_topo_level(env, topo_info,
                                                            next_level);
         offset_next_level = apicid_offset_by_topo_level(topo_info,
                                                         next_level);
@@ -533,7 +558,8 @@ static void encode_cache_cpuid80000006(CPUCacheInfo *l2,
 }
 
 /* Encode cache info for CPUID[8000001D] */
-static void encode_cache_cpuid8000001d(CPUCacheInfo *cache,
+static void encode_cache_cpuid8000001d(CPUX86State *env,
+                                       CPUCacheInfo *cache,
                                        X86CPUTopoInfo *topo_info,
                                        uint32_t *eax, uint32_t *ebx,
                                        uint32_t *ecx, uint32_t *edx)
@@ -544,7 +570,9 @@ static void encode_cache_cpuid8000001d(CPUCacheInfo *cache,
     *eax = CACHE_TYPE(cache->type) | CACHE_LEVEL(cache->level) |
                (cache->self_init ? CACHE_SELF_INIT_LEVEL : 0);
     /* Bits 25:14 - NumSharingCache: maximum 4095. */
-    *eax |= MIN(max_thread_ids_for_cache(topo_info, cache->share_level), 4095) << 14;
+    *eax |= MIN(max_thread_ids_for_cache(env, topo_info,
+                                         cache->share_level),
+                4095) << 14;
 
     assert(cache->line_size > 0);
     assert(cache->partitions > 0);
@@ -588,7 +616,11 @@ static void encode_topo_cpuid8000001e(X86CPU *cpu, X86CPUTopoInfo *topo_info,
      *  NOTE: CoreId is already part of apic_id. Just use it. We can
      *  use all the 8 bits to represent the core_id here.
      */
-    *ebx = ((topo_info->threads_per_core - 1) << 8) | (topo_ids.core_id & 0xFF);
+    uint32_t threads_per_core =
+        num_threads_by_topo_level(&cpu->env, topo_info,
+                                  CPU_TOPOLOGY_LEVEL_CORE);
+
+    *ebx = ((threads_per_core - 1) << 8) | (topo_ids.core_id & 0xFF);
 
     /*
      * CPUID_Fn8000001E_ECX [Node Identifiers] (NodeId)
@@ -8621,7 +8653,8 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
     X86CPUTopoInfo *topo_info = &env->topo_info;
     uint32_t threads_per_pkg;
 
-    threads_per_pkg = x86_threads_per_pkg(topo_info);
+    threads_per_pkg = num_threads_by_topo_level(env, topo_info,
+                                                CPU_TOPOLOGY_LEVEL_SOCKET);
 
     /* Calculate & apply limits for different index ranges */
     if (index >= 0xC0000000) {
@@ -8727,7 +8760,7 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
                     *eax &= ~0x3FFC000;
 
                     /* Share the cache at package level. */
-                    *eax |= MIN(max_thread_ids_for_cache(topo_info,
+                    *eax |= MIN(max_thread_ids_for_cache(env, topo_info,
                                 CPU_TOPOLOGY_LEVEL_SOCKET), 4095) << 14;
                 }
             }
@@ -8738,26 +8771,26 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
 
             switch (count) {
             case 0: /* L1 dcache info */
-                encode_cache_cpuid4(caches->l1d_cache, topo_info,
+                encode_cache_cpuid4(env, caches->l1d_cache, topo_info,
                                     eax, ebx, ecx, edx);
                 if (!cpu->l1_cache_per_core) {
                     *eax &= ~MAKE_64BIT_MASK(14, 12);
                 }
                 break;
             case 1: /* L1 icache info */
-                encode_cache_cpuid4(caches->l1i_cache, topo_info,
+                encode_cache_cpuid4(env, caches->l1i_cache, topo_info,
                                     eax, ebx, ecx, edx);
                 if (!cpu->l1_cache_per_core) {
                     *eax &= ~MAKE_64BIT_MASK(14, 12);
                 }
                 break;
             case 2: /* L2 cache info */
-                encode_cache_cpuid4(caches->l2_cache, topo_info,
+                encode_cache_cpuid4(env, caches->l2_cache, topo_info,
                                     eax, ebx, ecx, edx);
                 break;
             case 3: /* L3 cache info */
                 if (cpu->enable_l3_cache) {
-                    encode_cache_cpuid4(caches->l3_cache, topo_info,
+                    encode_cache_cpuid4(env, caches->l3_cache, topo_info,
                                         eax, ebx, ecx, edx);
                     break;
                 }
@@ -8842,7 +8875,8 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         switch (count) {
         case 0:
             *eax = apicid_core_offset(topo_info);
-            *ebx = topo_info->threads_per_core;
+            *ebx = num_threads_by_topo_level(env, topo_info,
+                                             CPU_TOPOLOGY_LEVEL_CORE);
             *ecx |= CPUID_B_ECX_TOPO_LEVEL_SMT << 8;
             break;
         case 1:
@@ -9256,19 +9290,19 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         }
         switch (count) {
         case 0: /* L1 dcache info */
-            encode_cache_cpuid8000001d(env->cache_info.l1d_cache,
+            encode_cache_cpuid8000001d(env, env->cache_info.l1d_cache,
                                        topo_info, eax, ebx, ecx, edx);
             break;
         case 1: /* L1 icache info */
-            encode_cache_cpuid8000001d(env->cache_info.l1i_cache,
+            encode_cache_cpuid8000001d(env, env->cache_info.l1i_cache,
                                        topo_info, eax, ebx, ecx, edx);
             break;
         case 2: /* L2 cache info */
-            encode_cache_cpuid8000001d(env->cache_info.l2_cache,
+            encode_cache_cpuid8000001d(env, env->cache_info.l2_cache,
                                        topo_info, eax, ebx, ecx, edx);
             break;
         case 3: /* L3 cache info */
-            encode_cache_cpuid8000001d(env->cache_info.l3_cache,
+            encode_cache_cpuid8000001d(env, env->cache_info.l3_cache,
                                        topo_info, eax, ebx, ecx, edx);
             break;
         default: /* end of info */
@@ -9744,7 +9778,8 @@ void x86_cpu_expand_features(X86CPU *cpu, Error **errp)
         }
     }
 
-    if (x86_threads_per_pkg(&env->topo_info) > 1) {
+    if (num_threads_by_topo_level(env, &env->topo_info,
+                                  CPU_TOPOLOGY_LEVEL_SOCKET) > 1) {
         env->features[FEAT_1_EDX] |= CPUID_HT;
 
         /*
@@ -10227,13 +10262,17 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
      * based on inputs (sockets,cores,threads), it is still better to give
      * users a warning.
      */
+    uint32_t threads_per_core =
+        num_threads_by_topo_level(env, &env->topo_info,
+                                  CPU_TOPOLOGY_LEVEL_CORE);
+
     if (IS_AMD_CPU(env) &&
         !(env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_TOPOEXT) &&
-        env->topo_info.threads_per_core > 1) {
+        threads_per_core > 1) {
             warn_report_once("This family of AMD CPU doesn't support "
-                             "hyperthreading(%d). Please configure -smp "
+                             "hyperthreading(%u). Please configure -smp "
                              "options properly or try enabling topoext "
-                             "feature.", env->topo_info.threads_per_core);
+                             "feature.", threads_per_core);
     }
 
     /* For 64bit systems think about the number of physical bits to present.
