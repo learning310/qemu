@@ -131,6 +131,7 @@
 #include "qapi/qapi-visit-block-core.h"
 #include "qapi/qapi-visit-compat.h"
 #include "qapi/qapi-visit-machine.h"
+#include "qapi/qapi-visit-machine-common.h"
 #include "qapi/qapi-visit-migration.h"
 #include "qapi/qapi-visit-ui.h"
 #include "qapi/qapi-commands-block-core.h"
@@ -176,6 +177,14 @@ static const char *accelerators;
 static bool have_custom_ram_size;
 static const char *ram_memdev_id;
 static QDict *machine_opts_dict;
+
+static QemuOptsList qemu_hybrid_cpu_opts = {
+    .name = "hybrid-cpu",
+    .head = QTAILQ_HEAD_INITIALIZER(qemu_hybrid_cpu_opts.head),
+    .desc = {
+        { /* end of list */ }
+    },
+};
 static QTAILQ_HEAD(, ObjectOption) object_opts = QTAILQ_HEAD_INITIALIZER(object_opts);
 static QTAILQ_HEAD(, DeviceOption) device_opts = QTAILQ_HEAD_INITIALIZER(device_opts);
 static int display_remote;
@@ -2018,8 +2027,15 @@ static bool object_create_early(const char *type)
 
 static void qemu_apply_machine_options(QDict *qdict)
 {
+    Error *err = NULL;
+
     object_set_props_from_keyval(OBJECT(current_machine), qdict,
                                  false, &error_fatal);
+
+    if (!machine_finalize_hybrid_cpu(current_machine, &err)) {
+        error_report_err(err);
+        exit(1);
+    }
 
     if (semihosting_enabled(false) && !semihosting_get_argc()) {
         /* fall back to the -kernel/-append */
@@ -2509,6 +2525,44 @@ static void configure_accelerators(const char *progname)
     }
 }
 
+static int hybrid_cpu_collect_opt(void *opaque, QemuOpts *opts, Error **errp)
+{
+    GPtrArray *groups = opaque;
+    HybridCoreGroup *grp = NULL;
+    Visitor *v = opts_visitor_new(opts);
+    bool ok;
+
+    ok = visit_type_HybridCoreGroup(v, NULL, &grp, errp);
+    visit_free(v);
+    if (!ok) {
+        qapi_free_HybridCoreGroup(grp);
+        return -1;
+    }
+
+    g_ptr_array_add(groups, grp);
+    return 0;
+}
+
+static void qemu_parse_hybrid_cpu_opts(MachineState *ms)
+{
+    QemuOptsList *olist = qemu_find_opts("hybrid-cpu");
+    GPtrArray *groups;
+    Error *err = NULL;
+
+    if (QTAILQ_EMPTY(&olist->head)) {
+        return;
+    }
+
+    groups = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)qapi_free_HybridCoreGroup);
+    if (qemu_opts_foreach(olist, hybrid_cpu_collect_opt, groups, &err) < 0 ||
+        !machine_set_hybrid_cpu_groups(ms, groups, &err)) {
+        g_ptr_array_unref(groups);
+        error_report_err(err);
+        exit(1);
+    }
+}
+
 static void qemu_validate_options(const QDict *machine_opts)
 {
     const char *kernel_filename = qdict_get_try_str(machine_opts, "kernel");
@@ -2888,6 +2942,7 @@ void qemu_init(int argc, char **argv)
     qemu_add_opts(&qemu_msg_opts);
     qemu_add_opts(&qemu_name_opts);
     qemu_add_opts(&qemu_numa_opts);
+    qemu_add_opts(&qemu_hybrid_cpu_opts);
     qemu_add_opts(&qemu_icount_opts);
     qemu_add_opts(&qemu_semihosting_config_opts);
     qemu_add_opts(&qemu_fw_cfg_opts);
@@ -3477,6 +3532,12 @@ void qemu_init(int argc, char **argv)
                 machine_parse_property_opt(qemu_find_opts("smp-opts"),
                                            "smp", optarg);
                 break;
+            case QEMU_OPTION_hybrid_cpu:
+                if (!qemu_opts_parse_noisily(qemu_find_opts("hybrid-cpu"),
+                                             optarg, false)) {
+                    exit(1);
+                }
+                break;
 #ifdef CONFIG_VNC
             case QEMU_OPTION_vnc:
                 vnc_parse(optarg);
@@ -3779,6 +3840,7 @@ void qemu_init(int argc, char **argv)
     parse_memory_options();
 
     qemu_create_machine(machine_opts_dict);
+    qemu_parse_hybrid_cpu_opts(current_machine);
 
     /*
      * Load incoming CPR state before any devices are created, because it
@@ -3848,6 +3910,7 @@ void qemu_init(int argc, char **argv)
     }
     /* NB: for machine none cpu_type could STILL be NULL here! */
 
+    machine_set_hybrid_cpu_types(current_machine);
     qemu_resolve_machine_memdev();
     parse_numa_opts(current_machine);
 
