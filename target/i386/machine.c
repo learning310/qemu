@@ -3,6 +3,8 @@
 #include "exec/cputlb.h"
 #include "hw/isa/isa.h"
 #include "migration/cpu.h"
+#include "migration/qemu-file.h"
+#include "qapi/error.h"
 #include "kvm/hyperv.h"
 #include "hw/i386/x86.h"
 #include "kvm/kvm_i386.h"
@@ -310,12 +312,27 @@ static int cpu_pre_save(void *opaque)
     return 0;
 }
 
+static bool hybrid_cpu_needed(void *opaque);
+
+static int cpu_pre_load(void *opaque)
+{
+    X86CPU *cpu = opaque;
+
+    cpu->hybrid_state_loaded = false;
+    return 0;
+}
+
 static int cpu_post_load(void *opaque, int version_id)
 {
     X86CPU *cpu = opaque;
     CPUState *cs = CPU(cpu);
     CPUX86State *env = &cpu->env;
     int i;
+
+    if (hybrid_cpu_needed(cpu) && !cpu->hybrid_state_loaded) {
+        error_report("hybrid CPU state missing from migration stream");
+        return -EINVAL;
+    }
 
     if (env->tsc_khz && env->user_tsc_khz &&
         env->tsc_khz != env->user_tsc_khz) {
@@ -1762,10 +1779,166 @@ static const VMStateDescription vmstate_apx = {
 };
 #endif
 
+#define HYBRID_CORE_TYPE_WIRE_DEFAULT     0
+#define HYBRID_CORE_TYPE_WIRE_INTEL_CORE  1
+#define HYBRID_CORE_TYPE_WIRE_INTEL_ATOM  2
+
+static uint32_t hybrid_core_type_to_wire(CpuCoreType core_type)
+{
+    switch (core_type) {
+    case CPU_CORE_TYPE_DEFAULT:
+        return HYBRID_CORE_TYPE_WIRE_DEFAULT;
+    case CPU_CORE_TYPE_INTEL_CORE:
+        return HYBRID_CORE_TYPE_WIRE_INTEL_CORE;
+    case CPU_CORE_TYPE_INTEL_ATOM:
+        return HYBRID_CORE_TYPE_WIRE_INTEL_ATOM;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static bool hybrid_core_type_from_wire(uint32_t wire, CpuCoreType *out)
+{
+    switch (wire) {
+    case HYBRID_CORE_TYPE_WIRE_DEFAULT:
+        *out = CPU_CORE_TYPE_DEFAULT;
+        return true;
+    case HYBRID_CORE_TYPE_WIRE_INTEL_CORE:
+        *out = CPU_CORE_TYPE_INTEL_CORE;
+        return true;
+    case HYBRID_CORE_TYPE_WIRE_INTEL_ATOM:
+        *out = CPU_CORE_TYPE_INTEL_ATOM;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool load_hybrid_core_type_equal(QEMUFile *f, void *pv, size_t size,
+                                        const VMStateField *field,
+                                        Error **errp)
+{
+    CpuCoreType *expected = pv;
+    CpuCoreType incoming_type;
+    uint32_t incoming;
+
+    qemu_get_be32s(f, &incoming);
+    if (!hybrid_core_type_from_wire(incoming, &incoming_type)) {
+        error_setg(errp, "invalid hybrid core-type value: %u", incoming);
+        return false;
+    }
+    if (*expected == incoming_type) {
+        return true;
+    }
+
+    error_setg(errp, "hybrid core-type mismatch: target=%s source=%s",
+               CpuCoreType_str(*expected), CpuCoreType_str(incoming_type));
+    return false;
+}
+
+static bool save_hybrid_core_type(QEMUFile *f, void *pv, size_t size,
+                                  const VMStateField *field,
+                                  JSONWriter *vmdesc, Error **errp)
+{
+    CpuCoreType *v = pv;
+    uint32_t val = hybrid_core_type_to_wire(*v);
+
+    qemu_put_be32s(f, &val);
+    return true;
+}
+
+static const VMStateInfo vmstate_info_hybrid_core_type_equal = {
+    .name = "hybrid core type equal",
+    .load = load_hybrid_core_type_equal,
+    .save = save_hybrid_core_type,
+};
+
+static bool load_hybrid_bool_equal(QEMUFile *f, void *pv, size_t size,
+                                   const VMStateField *field,
+                                   Error **errp)
+{
+    bool *expected = pv;
+    uint8_t incoming;
+
+    qemu_get_8s(f, &incoming);
+    if (incoming > 1) {
+        error_setg(errp, "invalid hybrid flag value: %u", incoming);
+        return false;
+    }
+    if (*expected == (bool)incoming) {
+        return true;
+    }
+
+    error_setg(errp, "hybrid topology flag mismatch: target=%d source=%u",
+               *expected, incoming);
+    return false;
+}
+
+static bool save_hybrid_bool(QEMUFile *f, void *pv, size_t size,
+                             const VMStateField *field,
+                             JSONWriter *vmdesc, Error **errp)
+{
+    bool *v = pv;
+    uint8_t val = *v ? 1 : 0;
+
+    qemu_put_8s(f, &val);
+    return true;
+}
+
+static const VMStateInfo vmstate_info_hybrid_bool_equal = {
+    .name = "hybrid bool equal",
+    .load = load_hybrid_bool_equal,
+    .save = save_hybrid_bool,
+};
+
+static bool hybrid_cpu_needed(void *opaque)
+{
+    X86CPU *cpu = opaque;
+    CPUX86State *env = &cpu->env;
+
+    return env->core_type != CPU_CORE_TYPE_DEFAULT ||
+           env->is_hybrid ||
+           env->topo_threads[CPU_TOPOLOGY_LEVEL_CORE] != 0;
+}
+
+static int hybrid_cpu_post_load(void *opaque, int version_id)
+{
+    X86CPU *cpu = opaque;
+
+    cpu->hybrid_state_loaded = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_hybrid_cpu = {
+    .name = "cpu/hybrid",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = hybrid_cpu_needed,
+    .post_load = hybrid_cpu_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SINGLE(env.core_type, X86CPU, 0,
+                       vmstate_info_hybrid_core_type_equal, CpuCoreType),
+        VMSTATE_SINGLE(env.is_hybrid, X86CPU, 0,
+                       vmstate_info_hybrid_bool_equal, bool),
+        VMSTATE_SINGLE(env.topo_threads[CPU_TOPOLOGY_LEVEL_THREAD], X86CPU, 0,
+                       vmstate_info_uint32_equal, uint32_t),
+        VMSTATE_SINGLE(env.topo_threads[CPU_TOPOLOGY_LEVEL_CORE], X86CPU, 0,
+                       vmstate_info_uint32_equal, uint32_t),
+        VMSTATE_SINGLE(env.topo_threads[CPU_TOPOLOGY_LEVEL_MODULE], X86CPU, 0,
+                       vmstate_info_uint32_equal, uint32_t),
+        VMSTATE_SINGLE(env.topo_threads[CPU_TOPOLOGY_LEVEL_DIE], X86CPU, 0,
+                       vmstate_info_uint32_equal, uint32_t),
+        VMSTATE_SINGLE(env.topo_threads[CPU_TOPOLOGY_LEVEL_SOCKET], X86CPU, 0,
+                       vmstate_info_uint32_equal, uint32_t),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_x86_cpu = {
     .name = "cpu",
     .version_id = 12,
     .minimum_version_id = 11,
+    .pre_load = cpu_pre_load,
     .pre_save = cpu_pre_save,
     .post_load = cpu_post_load,
     .fields = (const VMStateField[]) {
@@ -1916,6 +2089,7 @@ const VMStateDescription vmstate_x86_cpu = {
 #ifdef TARGET_X86_64
         &vmstate_apx,
 #endif
+        &vmstate_hybrid_cpu,
         NULL
     }
 };

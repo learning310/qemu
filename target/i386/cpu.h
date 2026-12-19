@@ -2525,6 +2525,9 @@ struct ArchCPU {
     int32_t hv_max_vps;
 
     bool xen_vapic;
+
+    /* Transient migration tracking for required hybrid subsections. */
+    bool hybrid_state_loaded;
 };
 
 typedef struct X86CPUModel X86CPUModel;
