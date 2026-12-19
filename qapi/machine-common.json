@@ -112,3 +112,55 @@
 ##
 { 'struct': 'SmpCachePropertiesWrapper',
   'data': { 'caches': ['SmpCacheProperties'] } }
+
+##
+# @CpuCoreType:
+#
+# Core type classification for hybrid CPU topologies.
+#
+# @default: homogeneous / unspecified core type.
+#
+# @intel-core: Intel Performance core (P-core).
+#
+# @intel-atom: Intel Efficiency core (E-core).
+#
+# Since: 11.1
+##
+{ 'enum': 'CpuCoreType',
+  'data': [ 'default', 'intel-core', 'intel-atom' ] }
+
+##
+# @HybridCoreGroup:
+#
+# Declarative specification of a set of cores sharing the same core
+# type and thread count within a socket/die/module container.
+# Coordinates must fall within the maximum topology grid defined by
+# `-smp`.
+#
+# @socket-id: socket index containing the cores (default 0).
+#
+# @die-id: die index within the socket (default 0).
+#
+# @module-id: module index within the die (default 0).
+#
+# @core-id: list of core indices within the module.  The `-hybrid-cpu`
+#     CLI option also accepts inclusive ranges such as `0-3` and
+#     repeated `core-id=` entries.
+#
+# @threads: number of logical threads per core in this group.  If
+#     omitted, defaults to 1 for @intel-atom and `-smp threads`
+#     otherwise.  Explicit values are validated only against
+#     `-smp threads`, not tied to @core-type.
+#
+# @core-type: core type for cores in this group.
+#
+# Since: 11.1
+##
+{ 'struct': 'HybridCoreGroup',
+  'data': {
+    '*socket-id': 'int',
+    '*die-id': 'int',
+    '*module-id': 'int',
+    'core-id': ['uint16'],
+    '*threads': 'int',
+    'core-type': 'CpuCoreType' } }
