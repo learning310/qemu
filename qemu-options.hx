@@ -354,6 +354,27 @@ SRST
     ``core-type``.  Unlisted cores are omitted (whitelist mode).
 ERST
 
+DEF("hybrid-cache", HAS_ARG, QEMU_OPTION_hybrid_cache,
+    "-hybrid-cache core-type=default|intel-core|intel-atom,cache=l1d|l1i|l2|l3\n"
+    "                [,topology=level][,size=bytes][,line-size=n]\n"
+    "                [,associativity=n][,partitions=n][,sets=n]\n"
+    "                override cache parameters for a hybrid core type (repeatable)\n",
+    QEMU_ARCH_ALL)
+SRST
+``-hybrid-cache core-type=default|intel-core|intel-atom,cache=l1d|l1i|l2|l3[,topology=level][,size=bytes][,line-size=n][,associativity=n][,partitions=n][,sets=n]``
+    Override cache capacity, geometry, or sharing topology level for all
+    CPUs of the specified ``core-type`` in a ``-hybrid-cpu`` topology.
+    Can be repeated once per ``(core-type, cache)`` pair.  Omitted
+    fields inherit values from the CPU model (and, for ``topology``,
+    from ``-machine smp-cache`` if configured).  ``size`` accepts QEMU
+    size suffixes such as ``32K``, ``48K``, or ``2M``.  When ``sets``
+    is omitted, it is derived from ``size``, ``line-size``,
+    ``partitions``, and ``associativity``; when ``size`` is omitted and
+    ``sets`` is given, ``size`` is derived from the geometry fields.
+    Caches shared across ``module``, ``die``, or ``socket`` containers
+    must agree across all core types within the same container.
+ERST
+
 DEF("smp", HAS_ARG, QEMU_OPTION_smp,
     "-smp [[cpus=]n][,maxcpus=maxcpus][,drawers=drawers][,books=books][,sockets=sockets]\n"
     "               [,dies=dies][,clusters=clusters][,modules=modules][,cores=cores]\n"

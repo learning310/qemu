@@ -185,6 +185,14 @@ static QemuOptsList qemu_hybrid_cpu_opts = {
         { /* end of list */ }
     },
 };
+
+static QemuOptsList qemu_hybrid_cache_opts = {
+    .name = "hybrid-cache",
+    .head = QTAILQ_HEAD_INITIALIZER(qemu_hybrid_cache_opts.head),
+    .desc = {
+        { /* end of list */ }
+    },
+};
 static QTAILQ_HEAD(, ObjectOption) object_opts = QTAILQ_HEAD_INITIALIZER(object_opts);
 static QTAILQ_HEAD(, DeviceOption) device_opts = QTAILQ_HEAD_INITIALIZER(device_opts);
 static int display_remote;
@@ -2563,6 +2571,44 @@ static void qemu_parse_hybrid_cpu_opts(MachineState *ms)
     }
 }
 
+static int hybrid_cache_collect_opt(void *opaque, QemuOpts *opts, Error **errp)
+{
+    GPtrArray *caches = opaque;
+    HybridCacheProperties *prop = NULL;
+    Visitor *v = opts_visitor_new(opts);
+    bool ok;
+
+    ok = visit_type_HybridCacheProperties(v, NULL, &prop, errp);
+    visit_free(v);
+    if (!ok) {
+        qapi_free_HybridCacheProperties(prop);
+        return -1;
+    }
+
+    g_ptr_array_add(caches, prop);
+    return 0;
+}
+
+static void qemu_parse_hybrid_cache_opts(MachineState *ms)
+{
+    QemuOptsList *olist = qemu_find_opts("hybrid-cache");
+    GPtrArray *caches;
+    Error *err = NULL;
+
+    if (QTAILQ_EMPTY(&olist->head)) {
+        return;
+    }
+
+    caches = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)qapi_free_HybridCacheProperties);
+    if (qemu_opts_foreach(olist, hybrid_cache_collect_opt, caches, &err) < 0 ||
+        !machine_set_hybrid_caches(ms, caches, &err)) {
+        g_ptr_array_unref(caches);
+        error_report_err(err);
+        exit(1);
+    }
+}
+
 static void qemu_validate_options(const QDict *machine_opts)
 {
     const char *kernel_filename = qdict_get_try_str(machine_opts, "kernel");
@@ -2943,6 +2989,7 @@ void qemu_init(int argc, char **argv)
     qemu_add_opts(&qemu_name_opts);
     qemu_add_opts(&qemu_numa_opts);
     qemu_add_opts(&qemu_hybrid_cpu_opts);
+    qemu_add_opts(&qemu_hybrid_cache_opts);
     qemu_add_opts(&qemu_icount_opts);
     qemu_add_opts(&qemu_semihosting_config_opts);
     qemu_add_opts(&qemu_fw_cfg_opts);
@@ -3538,6 +3585,12 @@ void qemu_init(int argc, char **argv)
                     exit(1);
                 }
                 break;
+            case QEMU_OPTION_hybrid_cache:
+                if (!qemu_opts_parse_noisily(qemu_find_opts("hybrid-cache"),
+                                             optarg, false)) {
+                    exit(1);
+                }
+                break;
 #ifdef CONFIG_VNC
             case QEMU_OPTION_vnc:
                 vnc_parse(optarg);
@@ -3841,6 +3894,7 @@ void qemu_init(int argc, char **argv)
 
     qemu_create_machine(machine_opts_dict);
     qemu_parse_hybrid_cpu_opts(current_machine);
+    qemu_parse_hybrid_cache_opts(current_machine);
 
     /*
      * Load incoming CPR state before any devices are created, because it
