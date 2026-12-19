@@ -740,6 +740,11 @@ HotpluggableCPUList *machine_query_hotpluggable_cpus(MachineState *machine)
         if (cpu) {
             cpu_item->qom_path = object_get_canonical_path(OBJECT(cpu));
         }
+        if (machine->possible_cpus->cpus[i].core_type !=
+            CPU_CORE_TYPE_DEFAULT) {
+            cpu_item->has_core_type = true;
+            cpu_item->core_type = machine->possible_cpus->cpus[i].core_type;
+        }
         QAPI_LIST_PREPEND(head, cpu_item);
     }
     return head;
