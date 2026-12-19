@@ -2247,6 +2247,7 @@ typedef struct CPUArchState {
      * with old QEMU versions.
      */
     CPUCaches cache_info;
+    CPUCacheInfo cache_info_data[CACHE_LEVEL_AND_TYPE__MAX];
     bool enable_legacy_cpuid2_cache;
     bool enable_legacy_vendor_cache;
 

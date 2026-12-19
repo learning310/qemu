@@ -10017,6 +10017,19 @@ static void x86_cpu_hyperv_realize(X86CPU *cpu)
     cpu->hyperv_limits[2] = 0;
 }
 
+static void x86_cpu_copy_cache_info(CPUX86State *env, const CPUCaches *src)
+{
+    env->cache_info_data[CACHE_LEVEL_AND_TYPE_L1D] = *src->l1d_cache;
+    env->cache_info_data[CACHE_LEVEL_AND_TYPE_L1I] = *src->l1i_cache;
+    env->cache_info_data[CACHE_LEVEL_AND_TYPE_L2] = *src->l2_cache;
+    env->cache_info_data[CACHE_LEVEL_AND_TYPE_L3] = *src->l3_cache;
+
+    env->cache_info.l1d_cache = &env->cache_info_data[CACHE_LEVEL_AND_TYPE_L1D];
+    env->cache_info.l1i_cache = &env->cache_info_data[CACHE_LEVEL_AND_TYPE_L1I];
+    env->cache_info.l2_cache = &env->cache_info_data[CACHE_LEVEL_AND_TYPE_L2];
+    env->cache_info.l3_cache = &env->cache_info_data[CACHE_LEVEL_AND_TYPE_L3];
+}
+
 #ifndef CONFIG_USER_ONLY
 static bool x86_cpu_update_smp_cache_topo(MachineState *ms, X86CPU *cpu,
                                           Error **errp)
@@ -10288,7 +10301,7 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
                        "CPU model '%s' doesn't support legacy-cache=off", name);
             return;
         }
-        env->cache_info = *cache_info;
+        x86_cpu_copy_cache_info(env, cache_info);
     } else {
         /* Build legacy cache information */
         if (!cpu->consistent_cache) {
@@ -10300,9 +10313,9 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
         }
 
         if (IS_AMD_CPU(env)) {
-            env->cache_info = legacy_amd_cache_info;
+            x86_cpu_copy_cache_info(env, &legacy_amd_cache_info);
         } else {
-            env->cache_info = legacy_intel_cache_info;
+            x86_cpu_copy_cache_info(env, &legacy_intel_cache_info);
         }
     }
 
