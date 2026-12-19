@@ -59,6 +59,10 @@ bool machine_finalize_hybrid_cpu(MachineState *ms, Error **errp);
 void machine_set_hybrid_cpu_types(MachineState *ms);
 unsigned int machine_topo_get_cores_per_socket(const MachineState *ms);
 unsigned int machine_topo_get_threads_per_socket(const MachineState *ms);
+void machine_topo_get_socket_counts(const MachineState *ms,
+                                    unsigned int socket_id,
+                                    unsigned int *cores,
+                                    unsigned int *threads);
 CpuTopologyLevel machine_get_cache_topo_level(const MachineState *ms,
                                               CacheLevelAndType cache);
 void machine_set_cache_topo_level(MachineState *ms, CacheLevelAndType cache,

@@ -403,6 +403,62 @@ unsigned int machine_topo_get_threads_per_socket(const MachineState *ms)
     return ms->smp.threads * machine_topo_get_cores_per_socket(ms);
 }
 
+void machine_topo_get_socket_counts(const MachineState *ms,
+                                    unsigned int socket_id,
+                                    unsigned int *cores,
+                                    unsigned int *threads)
+{
+    unsigned int core_count = 0;
+    unsigned int thread_count = 0;
+    bool have_prev = false;
+    int64_t prev_die = 0;
+    int64_t prev_module = 0;
+    int64_t prev_core = 0;
+    int i;
+
+    if (!ms->hybrid_cpu || !ms->possible_cpus) {
+        *cores = machine_topo_get_cores_per_socket(ms);
+        *threads = machine_topo_get_threads_per_socket(ms);
+        return;
+    }
+
+    /*
+     * Slots in hybrid mode are sorted in topology order (socket > die >
+     * module > core > thread), so identical (die, module, core) tuples
+     * appear contiguously.
+     */
+    for (i = 0; i < ms->possible_cpus->len; i++) {
+        const CPUArchId *slot = &ms->possible_cpus->cpus[i];
+        int64_t die_id = slot->props.has_die_id ? slot->props.die_id : 0;
+        int64_t module_id = slot->props.has_module_id ?
+                            slot->props.module_id : 0;
+        int64_t core_id = slot->props.has_core_id ? slot->props.core_id : 0;
+
+        if (!slot->props.has_socket_id ||
+            slot->props.socket_id != socket_id) {
+            continue;
+        }
+        if (slot->topo_threads[CPU_TOPOLOGY_LEVEL_SOCKET] > 0) {
+            if (thread_count == 0) {
+                thread_count = slot->topo_threads[CPU_TOPOLOGY_LEVEL_SOCKET];
+            }
+        } else {
+            thread_count++;
+        }
+        if (!have_prev || die_id != prev_die ||
+            module_id != prev_module || core_id != prev_core) {
+            core_count++;
+            prev_die = die_id;
+            prev_module = module_id;
+            prev_core = core_id;
+            have_prev = true;
+        }
+    }
+
+    *cores = core_count;
+    *threads = thread_count;
+}
+
 CpuTopologyLevel machine_get_cache_topo_level(const MachineState *ms,
                                               CacheLevelAndType cache)
 {
