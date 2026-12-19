@@ -522,6 +522,8 @@ uint32_t kvm_arch_get_supported_cpuid(KVMState *s, uint32_t function,
         if (!has_msr_arch_capabs) {
             ret &= ~CPUID_7_0_EDX_ARCH_CAPABILITIES;
         }
+        /* KVM may not report HYBRID; QEMU emulates it from hybrid topology. */
+        ret |= CPUID_7_0_EDX_HYBRID;
     } else if (function == 7 && index == 1 && reg == R_EAX) {
         /* Not new instructions, just an optimization.  */
         uint32_t eax;
