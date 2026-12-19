@@ -10153,6 +10153,278 @@ static bool x86_cpu_update_smp_cache_topo(MachineState *ms, X86CPU *cpu,
     }
     return true;
 }
+
+static bool x86_cpu_same_cache_container(const X86CPU *cpu,
+                                         const CPUArchId *slot,
+                                         CpuTopologyLevel level)
+{
+    int64_t slot_socket = slot->props.has_socket_id ?
+                          slot->props.socket_id : 0;
+    int64_t slot_die = slot->props.has_die_id ? slot->props.die_id : 0;
+    int64_t slot_module = slot->props.has_module_id ?
+                          slot->props.module_id : 0;
+
+    if (cpu->socket_id != slot_socket) {
+        return false;
+    }
+    if (level == CPU_TOPOLOGY_LEVEL_SOCKET) {
+        return true;
+    }
+    if (cpu->die_id != slot_die) {
+        return false;
+    }
+    if (level == CPU_TOPOLOGY_LEVEL_DIE) {
+        return true;
+    }
+    return cpu->module_id == slot_module;
+}
+
+static bool x86_cpu_cache_info_equal(const CPUCacheInfo *a,
+                                     const CPUCacheInfo *b)
+{
+    return a->size == b->size &&
+           a->line_size == b->line_size &&
+           a->associativity == b->associativity &&
+           a->partitions == b->partitions &&
+           a->sets == b->sets &&
+           a->share_level == b->share_level;
+}
+
+static bool x86_cpu_apply_hybrid_caches(MachineState *ms, X86CPU *cpu,
+                                        Error **errp)
+{
+    CPUX86State *env = &cpu->env;
+    bool has_override = false;
+    int c, i;
+
+    if (!machine_has_hybrid_caches(ms)) {
+        return true;
+    }
+
+    for (c = 0; c < CACHE_LEVEL_AND_TYPE__MAX; c++) {
+        const HybridCacheProperties *prop =
+            ms->hybrid_caches[env->core_type][c];
+        CPUCacheInfo *info = &env->cache_info_data[c];
+        bool geom_override;
+
+        if (!prop) {
+            continue;
+        }
+        has_override = true;
+
+        if (prop->has_topology &&
+            prop->topology != CPU_TOPOLOGY_LEVEL_DEFAULT) {
+            info->share_level = prop->topology;
+        }
+
+        geom_override = prop->has_size || prop->has_line_size ||
+                        prop->has_associativity || prop->has_partitions ||
+                        prop->has_sets;
+        if (!geom_override) {
+            continue;
+        }
+
+        uint64_t line_size = prop->has_line_size ?
+                             prop->line_size : info->line_size;
+        uint64_t partitions = prop->has_partitions ?
+                              prop->partitions : info->partitions;
+        uint64_t assoc = prop->has_associativity ?
+                         prop->associativity : info->associativity;
+        uint64_t size = prop->has_size ? prop->size : info->size;
+        uint64_t sets = prop->has_sets ? prop->sets : info->sets;
+        uint64_t way_bytes;
+
+        if (line_size == 0 || line_size > 4096 ||
+            partitions == 0 || partitions > UINT8_MAX ||
+            assoc == 0 || assoc > UINT8_MAX) {
+            error_setg(errp, "Invalid hybrid-cache geometry for core-type '%s' "
+                       "cache '%s'",
+                       CpuCoreType_str(env->core_type),
+                       CacheLevelAndType_str(c));
+            return false;
+        }
+
+        way_bytes = line_size * partitions * assoc;
+        if (prop->has_size && prop->has_sets) {
+            if (sets > UINT64_MAX / way_bytes || way_bytes * sets != size) {
+                error_setg(errp,
+                           "Invalid hybrid-cache '%s' for core-type '%s': "
+                           "size (%" PRIu64 ") != line-size (%" PRIu64 ") * "
+                           "partitions (%" PRIu64 ") * associativity (%" PRIu64
+                           ") * sets (%" PRIu64 ")",
+                           CacheLevelAndType_str(c),
+                           CpuCoreType_str(env->core_type),
+                           size, line_size, partitions, assoc, sets);
+                return false;
+            }
+        } else if (prop->has_size) {
+            if (size % way_bytes != 0) {
+                error_setg(errp,
+                           "Invalid hybrid-cache '%s' for core-type '%s': "
+                           "size (%" PRIu64 ") is not divisible by line-size "
+                           "(%" PRIu64 ") * partitions (%" PRIu64 ") * "
+                           "associativity (%" PRIu64 ")",
+                           CacheLevelAndType_str(c),
+                           CpuCoreType_str(env->core_type),
+                           size, line_size, partitions, assoc);
+                return false;
+            }
+            sets = size / way_bytes;
+        } else if (prop->has_sets) {
+            if (way_bytes > UINT32_MAX / sets) {
+                error_setg(errp,
+                           "Invalid hybrid-cache '%s' for core-type '%s': "
+                           "derived size overflows 32 bits",
+                           CacheLevelAndType_str(c),
+                           CpuCoreType_str(env->core_type));
+                return false;
+            }
+            size = way_bytes * sets;
+        } else {
+            if (size % way_bytes != 0) {
+                error_setg(errp,
+                           "Invalid hybrid-cache '%s' for core-type '%s': "
+                           "size (%" PRIu64 ") is not divisible by line-size "
+                           "(%" PRIu64 ") * partitions (%" PRIu64 ") * "
+                           "associativity (%" PRIu64 ")",
+                           CacheLevelAndType_str(c),
+                           CpuCoreType_str(env->core_type),
+                           size, line_size, partitions, assoc);
+                return false;
+            }
+            sets = size / way_bytes;
+        }
+
+        if (size == 0 || size > UINT32_MAX ||
+            sets == 0 || sets > UINT32_MAX) {
+            error_setg(errp, "Invalid hybrid-cache '%s' for core-type '%s': "
+                       "size or sets out of 32-bit range",
+                       CacheLevelAndType_str(c),
+                       CpuCoreType_str(env->core_type));
+            return false;
+        }
+        if (assoc >= sets) {
+            error_setg(errp, "Invalid hybrid-cache '%s' for core-type '%s': "
+                       "associativity (%" PRIu64 ") must be less than sets "
+                       "(%" PRIu64 ")",
+                       CacheLevelAndType_str(c),
+                       CpuCoreType_str(env->core_type), assoc, sets);
+            return false;
+        }
+
+        /* Ensure legacy CPUID.80000005H/80000006H encoders cannot assert. */
+        if ((c == CACHE_LEVEL_AND_TYPE_L1D ||
+             c == CACHE_LEVEL_AND_TYPE_L1I) &&
+            !(cpu->vendor_cpuid_only_v2 && IS_INTEL_CPU(env))) {
+            if (size % KiB != 0 || size / KiB > UINT8_MAX ||
+                line_size > UINT8_MAX) {
+                error_setg(errp,
+                           "Invalid hybrid-cache '%s' for core-type '%s': "
+                           "incompatible with CPUID.80000005H encoding",
+                           CacheLevelAndType_str(c),
+                           CpuCoreType_str(env->core_type));
+                return false;
+            }
+        } else if (c == CACHE_LEVEL_AND_TYPE_L2) {
+            if (size % KiB != 0 || size / KiB > UINT16_MAX ||
+                line_size > UINT8_MAX) {
+                error_setg(errp, "Invalid hybrid-cache l2 for core-type '%s': "
+                           "incompatible with CPUID.80000006H encoding",
+                           CpuCoreType_str(env->core_type));
+                return false;
+            }
+        } else if (c == CACHE_LEVEL_AND_TYPE_L3 &&
+                   cpu->enable_l3_cache &&
+                   !(cpu->vendor_cpuid_only_v2 &&
+                     (IS_INTEL_CPU(env) || IS_ZHAOXIN_CPU(env)))) {
+            if (size % (512 * KiB) != 0 || size / (512 * KiB) > 0x3fff ||
+                line_size > UINT8_MAX) {
+                error_setg(errp, "Invalid hybrid-cache l3 for core-type '%s': "
+                           "incompatible with CPUID.80000006H encoding",
+                           CpuCoreType_str(env->core_type));
+                return false;
+            }
+        }
+
+        info->size = size;
+        info->line_size = line_size;
+        info->associativity = assoc;
+        info->partitions = partitions;
+        info->sets = sets;
+    }
+
+    if (has_override) {
+        if (cpu->cache_info_passthrough) {
+            error_setg(errp,
+                       "Cannot combine host-cache-info=on with hybrid-cache");
+            return false;
+        }
+        /* Ensure all CPUID cache leaves reflect the per-CPU cache_info. */
+        env->enable_legacy_vendor_cache = false;
+        env->enable_legacy_cpuid2_cache = false;
+
+        if (env->cache_info.l1d_cache->share_level >
+            env->cache_info.l2_cache->share_level ||
+            env->cache_info.l1i_cache->share_level >
+            env->cache_info.l2_cache->share_level) {
+            error_setg(errp,
+                       "Invalid hybrid-cache topology for core-type '%s': "
+                       "L2 cache topology level shouldn't be lower than "
+                       "L1 cache",
+                       CpuCoreType_str(env->core_type));
+            return false;
+        }
+        if (env->cache_info.l2_cache->share_level >
+            env->cache_info.l3_cache->share_level) {
+            error_setg(errp,
+                       "Invalid hybrid-cache topology for core-type '%s': "
+                       "L3 cache topology level shouldn't be lower than "
+                       "L2 cache",
+                       CpuCoreType_str(env->core_type));
+            return false;
+        }
+    }
+
+    if (!ms->possible_cpus) {
+        return true;
+    }
+
+    for (i = 0; i < ms->possible_cpus->len; i++) {
+        const CPUArchId *slot = &ms->possible_cpus->cpus[i];
+        CPUX86State *other;
+
+        if (!slot->cpu || slot->cpu == CPU(cpu)) {
+            continue;
+        }
+        other = &X86_CPU(slot->cpu)->env;
+        if (other->core_type == env->core_type) {
+            continue;
+        }
+
+        for (c = 0; c < CACHE_LEVEL_AND_TYPE__MAX; c++) {
+            const CPUCacheInfo *a = &env->cache_info_data[c];
+            const CPUCacheInfo *b = &other->cache_info_data[c];
+            CpuTopologyLevel max_level = MAX(a->share_level, b->share_level);
+
+            if (max_level <= CPU_TOPOLOGY_LEVEL_CORE) {
+                continue;
+            }
+            if (x86_cpu_same_cache_container(cpu, slot, max_level) &&
+                !x86_cpu_cache_info_equal(a, b)) {
+                error_setg(errp, "Invalid hybrid-cache configuration: %s cache "
+                           "differs between core-type '%s' and '%s' within the "
+                           "same %s container",
+                           CacheLevelAndType_str(c),
+                           CpuCoreType_str(env->core_type),
+                           CpuCoreType_str(other->core_type),
+                           CpuTopologyLevel_str(max_level));
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
 #endif
 
 static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
@@ -10410,6 +10682,9 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
         if (!x86_cpu_update_smp_cache_topo(ms, cpu, errp)) {
             return;
         }
+    }
+    if (!x86_cpu_apply_hybrid_caches(ms, cpu, errp)) {
+        return;
     }
 
     qemu_register_reset(x86_cpu_machine_reset_cb, cpu);
