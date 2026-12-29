@@ -30,9 +30,18 @@ EXTRA_RUNS+=$(MULTIARCH_RUNS)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $< -o $@ $(LDFLAGS)
 
 memory: CFLAGS+=-DCHECK_UNALIGNED=1
+test-cr4: CFLAGS+=-mno-red-zone
 
 # Running
 QEMU_OPTS+=-device isa-debugcon,chardev=output -device isa-debug-exit,iobase=0xf4,iosize=0x4 -kernel
+
+run-test-cr4: test-cr4
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-cr4: PASS" $<.out)
 
 ifeq ($(CONFIG_PLUGIN),y)
 run-plugin-patch-target-with-libpatch.so:		\
