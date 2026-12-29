@@ -1214,7 +1214,7 @@ static void do_interrupt64_fred(CPUX86State *env, int intno, int error_code,
         new_rip += 256;
     }
     if (!is_canonical_addr(env, new_rip)) {
-        raise_exception_err(env, EXCP0D_GPF, 0);
+        raise_exception_err(env, EXCP0D_GPF, ext_err);
     }
 
     if (old_cpl == 3 && !nested && !is_df) {
