@@ -18,9 +18,11 @@
  */
 
 #include "qemu/osdep.h"
+#include "accel/tcg/cpu-loop.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "exec/log.h"
+#include "system/runstate.h"
 #include "tcg/helper-tcg.h"
 
 static void sm_state_init_64(X86CPU *cpu)
@@ -338,6 +340,44 @@ void helper_rsm(CPUX86State *env)
 
     if (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_LM) {
         rsm_load_regs_64(env);
+#ifdef TARGET_X86_64
+        /*
+         * Intel FRED Specification Section 12: if CR4.FRED would be 1 after
+         * RSM and the restored state violates FRED invariants, enter shutdown.
+         */
+        if (env->cr[4] & CR4_FRED_MASK) {
+            int cpl = env->hflags & HF_CPL_MASK;
+            bool invalid = false;
+
+            if (!(env->efer & MSR_EFER_LMA) ||
+                !(env->cr[0] & CR0_PE_MASK) ||
+                !(env->cr[0] & CR0_PG_MASK) ||
+                !(env->cr[4] & CR4_PAE_MASK)) {
+                invalid = true;
+            } else if (cpl == 1 || cpl == 2) {
+                invalid = true;
+            } else if (cpl == 0 && !(env->hflags & HF_CS64_MASK)) {
+                invalid = true;
+            } else if (cpl == 3 &&
+                       ((env->eflags & IOPL_MASK) != 0 ||
+                        (env->hflags2 & HF2_STI_INHIBIT_MASK))) {
+                invalid = true;
+            }
+
+            if (invalid) {
+                CPUState *cs = CPU(cpu);
+
+                if (env->hflags & HF_GUEST_MASK) {
+                    cpu_vmexit(env, SVM_EXIT_SHUTDOWN, 0, GETPC());
+                }
+                qemu_log_mask(CPU_LOG_RESET,
+                              "SMM: RSM shutdown due to invalid FRED state\n");
+                qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+                cs->exception_index = EXCP_HLT;
+                cpu_loop_exit(cs);
+            }
+        }
+#endif
     } else {
         rsm_load_regs_32(env);
     }
