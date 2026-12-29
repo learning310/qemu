@@ -758,6 +758,53 @@ static void test_nested_and_df(void)
     check(cap.frame.edata == 0, "#DF edata == 0");
 }
 
+static volatile uint64_t watched_zero;
+
+static void test_pending_db_dropped(void)
+{
+    uint64_t dr7 = (1ULL << 1) |    /* G0 = 1 */
+                   (3ULL << 16) |   /* R/W0 = 11b (data read/write) */
+                   (2ULL << 18);    /* LEN0 = 10b (8 bytes) */
+    uint64_t div_rip = 0;
+
+    /*
+     * Intel FRED Spec Section 5.3: FRED event delivery drops any debug traps
+     * pending at the time the original event occurred. A `divq` reading a
+     * watched zero memory operand triggers both a data breakpoint (BP_CPU)
+     * and #DE; delivering #DE via FRED must drop the pending #DB rather than
+     * firing a spurious #DB at the first instruction of the FRED handler.
+     */
+    watched_zero = 0;
+    wrmsr(MSR_IA32_FRED_STKLVLS, 0);
+    set_fred_config(0, 0, 0);
+
+    asm volatile("mov %0, %%dr0" : : "r"((uint64_t)&watched_zero) : "memory");
+    asm volatile("mov %0, %%dr6" : : "r"(0ULL) : "memory");
+    asm volatile("mov %0, %%dr7" : : "r"(dr7) : "memory");
+
+    RUN_FRED_EVENT(
+        "xorl %%edx, %%edx\n"
+        "movq $1, %%rax\n"
+        "leaq 1f(%%rip), %%rcx\n"
+        "movq %%rcx, %0\n"
+        "1:\n"
+        "divq watched_zero(%%rip)\n",
+        : "=m"(div_rip)
+        :
+        : "rax", "rcx", "rdx", "rsi", "rdi",
+          "r8", "r9", "r10", "r11", "cc", "memory");
+
+    asm volatile("mov %0, %%dr7" : : "r"(0ULL) : "memory");
+    asm volatile("mov %0, %%dr6" : : "r"(0ULL) : "memory");
+
+    check(fred_ss_type(cap.frame.ss) == FRED_EVENT_HWEXC,
+          "Pending #DB dropped on #DE: type == HWEXC");
+    check(fred_ss_vector(cap.frame.ss) == 0,
+          "Pending #DB dropped on #DE: vector == 0 (#DE, not spurious #DB)");
+    check(cap.frame.rip == div_rip,
+          "Pending #DB dropped on #DE: saved RIP == divq");
+}
+
 int main(void)
 {
     uint64_t orig_cr4;
@@ -779,6 +826,7 @@ int main(void)
     test_sti_shadow();
     test_ring3_entry();
     test_nested_and_df();
+    test_pending_db_dropped();
 
     check(write_cr4_safe(orig_cr4 & ~CR4_FRED, &err) == -1,
           "Disable CR4.FRED");
