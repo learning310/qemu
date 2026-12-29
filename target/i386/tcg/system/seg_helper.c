@@ -125,6 +125,7 @@ void x86_cpu_do_interrupt(CPUState *cs)
                          env->exception_next_eip, 0);
         /* successfully delivered */
         env->old_exception = -1;
+        env->in_fred_delivery = false;
     }
 }
 
@@ -196,7 +197,9 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
     case CPU_INTERRUPT_NMI:
         cpu_svm_check_intercept_param(env, SVM_EXIT_NMI, 0, 0);
         cpu_reset_interrupt(cs, CPU_INTERRUPT_NMI);
-        env->hflags2 |= HF2_NMI_MASK;
+        if (!(env->hflags & HF_FRED_MASK)) {
+            env->hflags2 |= HF2_NMI_MASK;
+        }
         env->fred_event_type = FRED_EVENT_TYPE_NMI;
         env->fred_insn_len = 0;
         env->fred_event_data = 0;
