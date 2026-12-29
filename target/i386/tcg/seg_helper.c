@@ -1361,6 +1361,184 @@ void HELPER(erets)(CPUX86State *env)
         HELPER(single_step)(env);
     }
 }
+
+/*
+ * ERETU - Event Return to User (Intel FRED Specification, Section 6.2
+ * and Appendix A.3).
+ */
+void HELPER(eretu)(CPUX86State *env)
+{
+    uintptr_t retaddr = GETPC();
+    uint64_t rsp = env->regs[R_ESP];
+    bool old_tf = !!(env->eflags & TF_MASK);
+    uint64_t new_rip, temp_cs, new_rflags, new_rsp, temp_ss;
+    uint16_t cs_sel, ss_sel, star_user;
+    uint32_t cs_base, cs_limit, cs_flags;
+    uint32_t ss_base, ss_limit, ss_flags;
+    bool load_from_dt = false;
+    target_ulong cs_desc_ptr = 0, ss_desc_ptr = 0;
+    bool pend_db, nmi_unblock;
+    target_ulong old_gs_base;
+    int mmu_idx;
+
+    if ((env->fred_config & MSR_IA32_FRED_CONFIG_CSL_MASK) != 0) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+    }
+
+    /*
+     * ERETU skips the 8-byte error code at [RSP+0] and pops 5 qwords from
+     * [RSP+8..+47]. Check canonicality before each qword access (#SS(0)) and
+     * perform all validation before mutating any architectural state.
+     */
+    mmu_idx = x86_mmu_index_pl(env, 0);
+    new_rip = fred_popq_ra(env, rsp + 8, mmu_idx, retaddr);
+    temp_cs = fred_popq_ra(env, rsp + 16, mmu_idx, retaddr);
+    new_rflags = fred_popq_ra(env, rsp + 24, mmu_idx, retaddr);
+    new_rsp = fred_popq_ra(env, rsp + 32, mmu_idx, retaddr);
+    temp_ss = fred_popq_ra(env, rsp + 40, mmu_idx, retaddr);
+
+    if ((temp_cs & 0xffffffffffff0003ULL) != 3 ||
+        (new_rflags & 0xffffffffffc2b02aULL) != 0x2ULL ||
+        (temp_ss & 0xfff80003ULL) != 3) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+    }
+
+    pend_db = !!(temp_ss & FRED_SS_SWEVENT);
+    nmi_unblock = !!(temp_ss & FRED_SS_NMI);
+
+    cs_sel = temp_cs & 0xffff;
+    ss_sel = temp_ss & 0xffff;
+    star_user = (env->star >> 48) & 0xffff;
+
+    if (cs_sel == (uint16_t)(star_user + 16) &&
+        ss_sel == (uint16_t)(star_user + 8)) {
+        /* Standard ring-3 64-bit configuration */
+        cs_base = 0;
+        cs_limit = 0xffffffff;
+        cs_flags = DESC_G_MASK | DESC_P_MASK | DESC_S_MASK |
+                   (3 << DESC_DPL_SHIFT) | DESC_CS_MASK | DESC_R_MASK |
+                   DESC_A_MASK | DESC_L_MASK;
+        ss_base = 0;
+        ss_limit = 0xffffffff;
+        ss_flags = DESC_G_MASK | DESC_B_MASK | DESC_P_MASK | DESC_S_MASK |
+                   (3 << DESC_DPL_SHIFT) | DESC_W_MASK | DESC_A_MASK;
+    } else if (cs_sel == star_user &&
+               ss_sel == (uint16_t)(star_user + 8)) {
+        /* Standard ring-3 compatibility configuration */
+        cs_base = 0;
+        cs_limit = 0xffffffff;
+        cs_flags = DESC_G_MASK | DESC_B_MASK | DESC_P_MASK | DESC_S_MASK |
+                   (3 << DESC_DPL_SHIFT) | DESC_CS_MASK | DESC_R_MASK |
+                   DESC_A_MASK;
+        ss_base = 0;
+        ss_limit = 0xffffffff;
+        ss_flags = DESC_G_MASK | DESC_B_MASK | DESC_P_MASK | DESC_S_MASK |
+                   (3 << DESC_DPL_SHIFT) | DESC_W_MASK | DESC_A_MASK;
+    } else {
+        uint32_t e1, e2, ss_e1, ss_e2;
+        SegmentCache *dt;
+        int dpl;
+
+        /* Load CS descriptor as IRET returning to ring 3 */
+        if ((cs_sel & 0xfffc) == 0) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+        }
+        if (load_segment_ra(env, &e1, &e2, cs_sel, retaddr) != 0) {
+            raise_exception_err_ra(env, EXCP0D_GPF, cs_sel & 0xfffc, retaddr);
+        }
+        if (!(e2 & DESC_S_MASK) || !(e2 & DESC_CS_MASK) ||
+            ((e2 & DESC_L_MASK) && (e2 & DESC_B_MASK))) {
+            raise_exception_err_ra(env, EXCP0D_GPF, cs_sel & 0xfffc, retaddr);
+        }
+        dpl = (e2 >> DESC_DPL_SHIFT) & 3;
+        if (!(e2 & DESC_C_MASK) && dpl != 3) {
+            raise_exception_err_ra(env, EXCP0D_GPF, cs_sel & 0xfffc, retaddr);
+        }
+        if (!(e2 & DESC_P_MASK)) {
+            raise_exception_err_ra(env, EXCP0B_NOSEG, cs_sel & 0xfffc,
+                                   retaddr);
+        }
+        dt = (cs_sel & 0x4) ? &env->ldt : &env->gdt;
+        cs_desc_ptr = dt->base + (cs_sel & ~7);
+
+        /* Load SS descriptor as IRET returning to ring 3 */
+        if ((ss_sel & 0xfffc) == 0) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+        }
+        if (load_segment_ra(env, &ss_e1, &ss_e2, ss_sel, retaddr) != 0) {
+            raise_exception_err_ra(env, EXCP0D_GPF, ss_sel & 0xfffc, retaddr);
+        }
+        if (!(ss_e2 & DESC_S_MASK) || (ss_e2 & DESC_CS_MASK) ||
+            !(ss_e2 & DESC_W_MASK)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, ss_sel & 0xfffc, retaddr);
+        }
+        dpl = (ss_e2 >> DESC_DPL_SHIFT) & 3;
+        if (dpl != 3) {
+            raise_exception_err_ra(env, EXCP0D_GPF, ss_sel & 0xfffc, retaddr);
+        }
+        if (!(ss_e2 & DESC_P_MASK)) {
+            raise_exception_err_ra(env, EXCP0C_STACK, ss_sel & 0xfffc,
+                                   retaddr);
+        }
+        dt = (ss_sel & 0x4) ? &env->ldt : &env->gdt;
+        ss_desc_ptr = dt->base + (ss_sel & ~7);
+
+        cs_base = get_seg_base(e1, e2);
+        cs_limit = get_seg_limit(e1, e2);
+        cs_flags = e2;
+        ss_base = get_seg_base(ss_e1, ss_e2);
+        ss_limit = get_seg_limit(ss_e1, ss_e2);
+        ss_flags = ss_e2;
+        load_from_dt = true;
+    }
+
+    if (cs_flags & DESC_L_MASK) {
+        if (!is_canonical_addr(env, new_rip)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+        }
+    } else {
+        new_rip &= 0xffffffffULL;
+        if (new_rip > cs_limit) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+        }
+        new_rsp &= 0xffffffffULL;
+    }
+
+    if (load_from_dt) {
+        if (!(cs_flags & DESC_A_MASK)) {
+            cs_flags |= DESC_A_MASK;
+            cpu_stl_kernel_ra(env, cs_desc_ptr + 4, cs_flags, retaddr);
+        }
+        if (!(ss_flags & DESC_A_MASK)) {
+            ss_flags |= DESC_A_MASK;
+            cpu_stl_kernel_ra(env, ss_desc_ptr + 4, ss_flags, retaddr);
+        }
+    }
+
+    /* Commit return state atomically */
+    env->eip = new_rip;
+    env->regs[R_ESP] = new_rsp;
+    cpu_load_eflags(env, new_rflags,
+                    TF_MASK | AC_MASK | ID_MASK | IF_MASK | IOPL_MASK |
+                    VM_MASK | RF_MASK | NT_MASK | VIF_MASK | VIP_MASK);
+    cpu_x86_load_seg_cache(env, R_CS, cs_sel, cs_base, cs_limit, cs_flags);
+    cpu_x86_load_seg_cache(env, R_SS, ss_sel, ss_base, ss_limit, ss_flags);
+
+    old_gs_base = env->segs[R_GS].base;
+    env->segs[R_GS].base = env->kernelgsbase;
+    env->kernelgsbase = old_gs_base;
+
+    env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+    env->hflags2 &= ~HF2_STI_INHIBIT_MASK;
+
+    if (nmi_unblock) {
+        env->hflags2 &= ~HF2_NMI_MASK;
+    }
+
+    if (old_tf || (pend_db && (new_rflags & TF_MASK))) {
+        HELPER(single_step)(env);
+    }
+}
 #endif /* TARGET_X86_64 */
 
 void HELPER(sysret)(CPUX86State *env, int dflag)
