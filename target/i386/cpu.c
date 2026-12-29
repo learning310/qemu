@@ -1006,7 +1006,7 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
 #define TCG_7_0_EDX_FEATURES (CPUID_7_0_EDX_FSRM | CPUID_7_0_EDX_KERNEL_FEATURES)
 
 #ifdef TARGET_X86_64
-#define TCG_7_1_EAX_64_FEATURES CPUID_7_1_EAX_LKGS
+#define TCG_7_1_EAX_64_FEATURES (CPUID_7_1_EAX_FRED | CPUID_7_1_EAX_LKGS)
 #else
 #define TCG_7_1_EAX_64_FEATURES 0
 #endif
