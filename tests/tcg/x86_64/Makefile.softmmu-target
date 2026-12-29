@@ -47,6 +47,7 @@ test-fred-rsm-lma0: CFLAGS+=-mno-red-zone -DFRED_RSM_CASE=2
 test-fred-rsm-cpl1: CFLAGS+=-mno-red-zone -DFRED_RSM_CASE=3
 test-fred-rsm-cpl3-iopl: CFLAGS+=-mno-red-zone -DFRED_RSM_CASE=4
 test-fred-triple-fault: CFLAGS+=-mno-red-zone
+test-fred-svm: CFLAGS+=-mno-red-zone
 
 test-fred-rsm-lma0 test-fred-rsm-cpl1 test-fred-rsm-cpl3-iopl: \
 		test-fred-rsm.c $(LINK_SCRIPT) $(CRT_OBJS) $(MINILIB_OBJS)
@@ -259,6 +260,14 @@ run-test-fred-triple-fault: test-fred-triple-fault
 		  $(QEMU_OPTS) $< && \
 	  grep -q "test-fred-triple-fault: triggering" $<.out && \
 	  grep -q "Triple fault" $<.reset.log)
+
+run-test-fred-svm: test-fred-svm
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max$(COMMA)+svm \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-svm: PASS" $<.out)
 
 EXTRA_RUNS+=run-test-wrmsrns-disabled run-test-lkgs-disabled \
 	run-test-fred-msrs-la48 run-test-fred-msrs-disabled \
