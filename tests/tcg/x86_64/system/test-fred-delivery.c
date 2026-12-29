@@ -805,6 +805,48 @@ static void test_pending_db_dropped(void)
           "Pending #DB dropped on #DE: saved RIP == divq");
 }
 
+
+static void test_inst_bp_survives_fred_delivery(void)
+{
+    /*
+     * Regression test for union type confusion in do_interrupt64_fred():
+     * env->cpu_breakpoint[i] and env->cpu_watchpoint[i] share a union.
+     * Clearing BP_WATCHPOINT_HIT through env->cpu_watchpoint[i] when DR0..DR3
+     * hold instruction breakpoints (DR7_TYPE_BP_INST) performs a 4-byte
+     * out-of-bounds read-modify-write at offset 32 past the 32-byte
+     * CPUBreakpoint allocation.
+     */
+    uint64_t dr7 = (1ULL << 1) | (1ULL << 3) | (1ULL << 5) | (1ULL << 7);
+    uint64_t dummy_base = (uint64_t)&watched_zero + 0x1000;
+
+    wrmsr(MSR_IA32_FRED_STKLVLS, 0);
+    set_fred_config(0, 0, 0);
+
+    for (int round = 0; round < 8; round++) {
+        asm volatile("mov %0, %%dr0" : : "r"(dummy_base + round * 16 + 0) : "memory");
+        asm volatile("mov %0, %%dr1" : : "r"(dummy_base + round * 16 + 4) : "memory");
+        asm volatile("mov %0, %%dr2" : : "r"(dummy_base + round * 16 + 8) : "memory");
+        asm volatile("mov %0, %%dr3" : : "r"(dummy_base + round * 16 + 12) : "memory");
+        asm volatile("mov %0, %%dr6" : : "r"(0ULL) : "memory");
+        asm volatile("mov %0, %%dr7" : : "r"(dr7) : "memory");
+
+        RUN_FRED_EVENT(
+            "int $0x80\n",
+            :
+            :
+            : "rax", "rcx", "rdx", "rsi", "rdi",
+              "r8", "r9", "r10", "r11", "cc", "memory");
+
+        /* Remove all 4 instruction breakpoints via QTAILQ_REMOVE */
+        asm volatile("mov %0, %%dr7" : : "r"(0ULL) : "memory");
+        asm volatile("mov %0, %%dr6" : : "r"(0ULL) : "memory");
+    }
+
+    check(fred_ss_type(cap.frame.ss) == FRED_EVENT_SWINT &&
+          fred_ss_vector(cap.frame.ss) == 0x80,
+          "Instruction breakpoints in DR0..DR3 survive FRED event delivery");
+}
+
 int main(void)
 {
     uint64_t orig_cr4;
@@ -827,6 +869,7 @@ int main(void)
     test_ring3_entry();
     test_nested_and_df();
     test_pending_db_dropped();
+    test_inst_bp_survives_fred_delivery();
 
     check(write_cr4_safe(orig_cr4 & ~CR4_FRED, &err) == -1,
           "Disable CR4.FRED");

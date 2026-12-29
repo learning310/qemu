@@ -122,6 +122,7 @@ void do_smm_enter(X86CPU *cpu);
 /* system/bpt_helper.c */
 bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update,
                           uint32_t *matched_out);
+void drop_pending_hw_watchpoints(CPUX86State *env);
 
 /*
  * Do the tasks usually performed by gen_eob().  Callers of this function

@@ -25,7 +25,6 @@
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/probe.h"
 #include "exec/log.h"
-#include "exec/watchpoint.h"
 #include "helper-tcg.h"
 #include "seg_helper.h"
 #include "access.h"
@@ -1201,20 +1200,7 @@ static void do_interrupt64_fred(CPUX86State *env, int intno, int error_code,
      * watchpoints before pushing the FRED frame so breakpoints hit during
      * the stack writes themselves are still preserved.
      */
-    {
-        CPUState *cs = env_cpu(env);
-
-        if (cs->watchpoint_hit && (cs->watchpoint_hit->flags & BP_CPU)) {
-            cs->watchpoint_hit->flags &= ~BP_WATCHPOINT_HIT;
-            cs->watchpoint_hit = NULL;
-            cpu_reset_interrupt(cs, CPU_INTERRUPT_DEBUG);
-        }
-        for (int i = 0; i < DR7_MAX_BP; i++) {
-            if (env->cpu_watchpoint[i]) {
-                env->cpu_watchpoint[i]->flags &= ~BP_WATCHPOINT_HIT;
-            }
-        }
-    }
+    drop_pending_hw_watchpoints(env);
 
     /*
      * Mark in-delivery before any check or memory write that can raise a

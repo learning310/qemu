@@ -214,6 +214,25 @@ bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update,
     return hit_enabled;
 }
 
+void drop_pending_hw_watchpoints(CPUX86State *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (cs->watchpoint_hit && (cs->watchpoint_hit->flags & BP_CPU)) {
+        cs->watchpoint_hit->flags &= ~BP_WATCHPOINT_HIT;
+        cs->watchpoint_hit = NULL;
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_DEBUG);
+    }
+    for (int i = 0; i < DR7_MAX_BP; i++) {
+        int type = hw_breakpoint_type(env->dr[7], i);
+
+        if ((type == DR7_TYPE_DATA_WR || type == DR7_TYPE_DATA_RW) &&
+            env->cpu_watchpoint[i]) {
+            env->cpu_watchpoint[i]->flags &= ~BP_WATCHPOINT_HIT;
+        }
+    }
+}
+
 void breakpoint_handler(CPUState *cs)
 {
     X86CPU *cpu = X86_CPU(cs);
