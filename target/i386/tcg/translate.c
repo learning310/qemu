@@ -2811,6 +2811,20 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             }
             assume_cc_op(s, CC_OP_EFLAGS);
             break;
+#ifdef TARGET_X86_64
+        case 6: /* lkgs */
+            if (!(s->cpuid_7_1_eax_features & CPUID_7_1_EAX_LKGS) ||
+                !CODE64(s) || CPL(s) != 0 ||
+                (s->prefix & (PREFIX_REPZ | PREFIX_REPNZ |
+                              PREFIX_LOCK)) != PREFIX_REPNZ) {
+                goto illegal_op;
+            }
+            t32 = tcg_temp_new_i32();
+            gen_ld_modrm(s, decode, MO_16);
+            tcg_gen_trunc_tl_i32(t32, s->T0);
+            gen_helper_lkgs(tcg_env, t32);
+            break;
+#endif
         default:
             goto illegal_op;
         }

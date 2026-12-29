@@ -32,6 +32,7 @@ EXTRA_RUNS+=$(MULTIARCH_RUNS)
 memory: CFLAGS+=-DCHECK_UNALIGNED=1
 test-cr4: CFLAGS+=-mno-red-zone
 test-wrmsrns: CFLAGS+=-mno-red-zone
+test-lkgs: CFLAGS+=-mno-red-zone
 
 # Running
 QEMU_OPTS+=-device isa-debugcon,chardev=output -device isa-debug-exit,iobase=0xf4,iosize=0x4 -kernel
@@ -62,7 +63,25 @@ run-test-wrmsrns-disabled: test-wrmsrns
 	  grep -q "wrmsrns=0" $@.out && \
 	  grep -q "test-wrmsrns: PASS" $@.out)
 
-EXTRA_RUNS+=run-test-wrmsrns-disabled
+run-test-lkgs: test-lkgs
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "lkgs=1" $<.out && \
+	  grep -q "test-lkgs: PASS" $<.out)
+
+run-test-lkgs-disabled: test-lkgs
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$@.out$(COMMA)id=output \
+		  -cpu max$(COMMA)-lkgs \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "lkgs=0" $@.out && \
+	  grep -q "test-lkgs: PASS" $@.out)
+
+EXTRA_RUNS+=run-test-wrmsrns-disabled run-test-lkgs-disabled
 
 ifeq ($(CONFIG_PLUGIN),y)
 run-plugin-patch-target-with-libpatch.so:		\
