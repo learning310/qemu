@@ -452,11 +452,12 @@ void x86_cpu_dump_state(CPUState *cs, FILE *f, int flags)
                      env->gdt.base, env->gdt.limit);
         qemu_fprintf(f, "IDT=     %016" PRIx64 " %08x\n",
                      env->idt.base, env->idt.limit);
-        qemu_fprintf(f, "CR0=%08x CR2=%016" PRIx64 " CR3=%016" PRIx64 " CR4=%08x\n",
+        qemu_fprintf(f, "CR0=%08x CR2=%016" PRIx64
+                     " CR3=%016" PRIx64 " CR4=%016" PRIx64 "\n",
                      (uint32_t)env->cr[0],
                      env->cr[2],
                      env->cr[3],
-                     (uint32_t)env->cr[4]);
+                     (uint64_t)env->cr[4]);
         for(i = 0; i < 4; i++)
             qemu_fprintf(f, "DR%d=%016" PRIx64 " ", i, env->dr[i]);
         qemu_fprintf(f, "\nDR6=%016" PRIx64 " DR7=%016" PRIx64 "\n",
@@ -504,6 +505,21 @@ void x86_cpu_dump_state(CPUState *cs, FILE *f, int flags)
         }
     }
     qemu_fprintf(f, "EFER=%016" PRIx64 "\n", env->efer);
+#ifdef TARGET_X86_64
+    if (env->hflags & HF_FRED_MASK) {
+        qemu_fprintf(f, "FRED_CONFIG=%016" PRIx64
+                     " FRED_STKLVLS=%016" PRIx64 "\n",
+                     env->fred_config, env->fred_stklvls);
+        qemu_fprintf(f, "FRED_RSP0=%016" PRIx64 " FRED_RSP1=%016" PRIx64 "\n",
+                     env->fred_rsp0, env->fred_rsp1);
+        qemu_fprintf(f, "FRED_RSP2=%016" PRIx64 " FRED_RSP3=%016" PRIx64 "\n",
+                     env->fred_rsp2, env->fred_rsp3);
+        qemu_fprintf(f, "FRED_SSP0=%016" PRIx64 " FRED_SSP1=%016" PRIx64 "\n",
+                     env->pl0_ssp, env->fred_ssp1);
+        qemu_fprintf(f, "FRED_SSP2=%016" PRIx64 " FRED_SSP3=%016" PRIx64 "\n",
+                     env->fred_ssp2, env->fred_ssp3);
+    }
+#endif
     if (flags & CPU_DUMP_FPU) {
         int fptag;
         const uint64_t avx512_mask = XSTATE_OPMASK_MASK | \
