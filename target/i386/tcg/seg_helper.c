@@ -1200,7 +1200,9 @@ static void do_interrupt64_fred(CPUX86State *env, int intno, int error_code,
      * watchpoints before pushing the FRED frame so breakpoints hit during
      * the stack writes themselves are still preserved.
      */
+#ifndef CONFIG_USER_ONLY
     drop_pending_hw_watchpoints(env);
+#endif
 
     /*
      * Mark in-delivery before any check or memory write that can raise a
