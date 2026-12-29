@@ -2045,6 +2045,11 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         if (!(e2 & DESC_CS_MASK)) {
             raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
         }
+#ifdef TARGET_X86_64
+        if ((env->hflags & HF_FRED_MASK) && cpl == 0 && !(e2 & DESC_L_MASK)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
+        }
+#endif
         dpl = (e2 >> DESC_DPL_SHIFT) & 3;
         if (e2 & DESC_C_MASK) {
             /* conforming code segment */
@@ -2074,6 +2079,11 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         env->eip = new_eip;
     } else {
         /* jump to call or task gate */
+#ifdef TARGET_X86_64
+        if (env->hflags & HF_FRED_MASK) {
+            raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
+        }
+#endif
         dpl = (e2 >> DESC_DPL_SHIFT) & 3;
         rpl = new_cs & 3;
         cpl = env->hflags & HF_CPL_MASK;
@@ -2225,6 +2235,11 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         if (!(e2 & DESC_CS_MASK)) {
             raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
         }
+#ifdef TARGET_X86_64
+        if ((env->hflags & HF_FRED_MASK) && cpl == 0 && !(e2 & DESC_L_MASK)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
+        }
+#endif
         dpl = (e2 >> DESC_DPL_SHIFT) & 3;
         if (e2 & DESC_C_MASK) {
             /* conforming code segment */
@@ -2287,6 +2302,11 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         }
     } else {
         /* check gate type */
+#ifdef TARGET_X86_64
+        if (env->hflags & HF_FRED_MASK) {
+            raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
+        }
+#endif
         type = (e2 >> DESC_TYPE_SHIFT) & 0x1f;
         dpl = (e2 >> DESC_DPL_SHIFT) & 3;
         rpl = new_cs & 3;
@@ -2616,7 +2636,8 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
             new_cs = popl(&sa) & 0xffff;
             if (is_iret) {
                 new_eflags = popl(&sa);
-                if (new_eflags & VM_MASK) {
+                if ((new_eflags & VM_MASK) && cpl == 0 &&
+                    !(env->hflags & HF_LMA_MASK)) {
                     goto return_to_vm86;
                 }
             }
@@ -2642,10 +2663,20 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
         !(e2 & DESC_CS_MASK)) {
         raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, retaddr);
     }
+#ifdef TARGET_X86_64
+    if ((env->hflags & HF_FRED_MASK) && cpl == 0 && !(e2 & DESC_L_MASK)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, retaddr);
+    }
+#endif
     rpl = new_cs & 3;
     if (rpl < cpl) {
         raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, retaddr);
     }
+#ifdef TARGET_X86_64
+    if ((env->hflags & HF_FRED_MASK) && rpl > cpl) {
+        raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, retaddr);
+    }
+#endif
     dpl = (e2 >> DESC_DPL_SHIFT) & 3;
     if (e2 & DESC_C_MASK) {
         if (dpl > rpl) {
