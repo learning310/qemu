@@ -1286,6 +1286,81 @@ static void do_interrupt64_fred(CPUX86State *env, int intno, int error_code,
     }
     env->in_fred_delivery = false;
 }
+
+static uint64_t fred_popq_ra(CPUX86State *env, uint64_t addr, int mmu_idx,
+                             uintptr_t retaddr)
+{
+    if (!is_canonical_addr(env, addr) || !is_canonical_addr(env, addr + 7)) {
+        raise_exception_err_ra(env, EXCP0C_STACK, 0, retaddr);
+    }
+    return cpu_ldq_le_mmuidx_ra(env, addr, mmu_idx, retaddr);
+}
+
+/*
+ * ERETS - Event Return to Supervisor (Intel FRED Specification, Section 6.1
+ * and Appendix A.2).
+ */
+void helper_erets(CPUX86State *env)
+{
+    uintptr_t retaddr = GETPC();
+    uint64_t rsp = env->regs[R_ESP];
+    bool old_tf = !!(env->eflags & TF_MASK);
+    bool old_sti_block = !!(env->hflags2 & HF2_STI_INHIBIT_MASK);
+    uint64_t new_rip, temp_cs, new_rflags, new_rsp, temp_ss;
+    uint32_t old_csl, new_csl;
+    bool sti_block, pend_db, nmi_unblock;
+    int mmu_idx;
+
+    /*
+     * ERETS skips the 8-byte error code at [RSP+0] and pops 5 qwords from
+     * [RSP+8..+47]. Check canonicality before each qword access (#SS(0)) and
+     * perform all validation before mutating any architectural state.
+     */
+    mmu_idx = x86_mmu_index_pl(env, 0);
+    new_rip = fred_popq_ra(env, rsp + 8, mmu_idx, retaddr);
+    temp_cs = fred_popq_ra(env, rsp + 16, mmu_idx, retaddr);
+    new_rflags = fred_popq_ra(env, rsp + 24, mmu_idx, retaddr);
+    new_rsp = fred_popq_ra(env, rsp + 32, mmu_idx, retaddr);
+    temp_ss = fred_popq_ra(env, rsp + 40, mmu_idx, retaddr);
+
+    if (!is_canonical_addr(env, new_rip) ||
+        (temp_cs & 0xfffffffffff8ffffULL) != env->segs[R_CS].selector ||
+        (new_rflags & 0xffffffffffc2802aULL) != 0x2ULL ||
+        (temp_ss & 0xfff8ffffULL) != env->segs[R_SS].selector) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+    }
+
+    old_csl = env->fred_config & MSR_IA32_FRED_CONFIG_CSL_MASK;
+    new_csl = MIN(old_csl, (uint32_t)((temp_cs >> FRED_CS_SL_SHIFT) & 3));
+    sti_block = !!(temp_ss & FRED_SS_STI);
+    pend_db = !!(temp_ss & FRED_SS_SWEVENT);
+    nmi_unblock = !!(temp_ss & FRED_SS_NMI);
+
+    /* Commit return state atomically */
+    env->eip = new_rip;
+    env->regs[R_ESP] = new_rsp;
+    cpu_load_eflags(env, new_rflags,
+                    TF_MASK | AC_MASK | ID_MASK | IF_MASK | IOPL_MASK |
+                    VM_MASK | RF_MASK | NT_MASK | VIF_MASK | VIP_MASK);
+    env->fred_config = (env->fred_config & ~MSR_IA32_FRED_CONFIG_CSL_MASK) |
+                       new_csl;
+
+    /* Clear pre-existing shadow before optionally applying STI_block */
+    env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+    env->hflags2 &= ~HF2_STI_INHIBIT_MASK;
+    if (sti_block && (new_rflags & IF_MASK) && !old_sti_block) {
+        env->hflags |= HF_INHIBIT_IRQ_MASK;
+        env->hflags2 |= HF2_STI_INHIBIT_MASK;
+    }
+
+    if (nmi_unblock) {
+        env->hflags2 &= ~HF2_NMI_MASK;
+    }
+
+    if (old_tf || (pend_db && (new_rflags & TF_MASK))) {
+        helper_single_step(env);
+    }
+}
 #endif /* TARGET_X86_64 */
 
 void helper_sysret(CPUX86State *env, int dflag)

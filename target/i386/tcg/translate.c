@@ -2896,7 +2896,26 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             s->base.is_jmp = DISAS_NORETURN;
             break;
 
-        case 0xca: /* clac */
+        case 0xca: /* clac / erets */
+            if ((s->prefix & (PREFIX_REPZ | PREFIX_REPNZ)) == PREFIX_REPNZ) {
+#ifdef TARGET_X86_64
+                if (!FRED(s) || !CODE64(s) || CPL(s) != 0) {
+                    goto illegal_op;
+                }
+                gen_update_cc_op(s);
+                gen_update_eip_cur(s);
+                gen_helper_erets(tcg_env);
+                assume_cc_op(s, CC_OP_EFLAGS);
+                tcg_gen_exit_tb(NULL, 0);
+                s->base.is_jmp = DISAS_NORETURN;
+                break;
+#else
+                goto illegal_op;
+#endif
+            }
+            if (s->prefix & (PREFIX_REPZ | PREFIX_REPNZ)) {
+                goto illegal_op;
+            }
             if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_SMAP)
                 || CPL(s) != 0) {
                 goto illegal_op;
