@@ -33,6 +33,24 @@ memory: CFLAGS+=-DCHECK_UNALIGNED=1
 test-cr4: CFLAGS+=-mno-red-zone
 test-wrmsrns: CFLAGS+=-mno-red-zone
 test-lkgs: CFLAGS+=-mno-red-zone
+test-fred-msrs: CFLAGS+=-mno-red-zone
+test-fred-delivery: CFLAGS+=-mno-red-zone
+test-erets: CFLAGS+=-mno-red-zone
+test-eretu: CFLAGS+=-mno-red-zone
+test-fred-syscall: CFLAGS+=-mno-red-zone
+test-fred-sysret: CFLAGS+=-mno-red-zone
+test-fred-far-xfer: CFLAGS+=-mno-red-zone
+test-fred-swapgs: CFLAGS+=-mno-red-zone
+test-fred-nmi: CFLAGS+=-mno-red-zone
+test-fred-rsm: CFLAGS+=-mno-red-zone
+test-fred-rsm-lma0: CFLAGS+=-mno-red-zone -DFRED_RSM_CASE=2
+test-fred-rsm-cpl1: CFLAGS+=-mno-red-zone -DFRED_RSM_CASE=3
+test-fred-rsm-cpl3-iopl: CFLAGS+=-mno-red-zone -DFRED_RSM_CASE=4
+test-fred-triple-fault: CFLAGS+=-mno-red-zone
+
+test-fred-rsm-lma0 test-fred-rsm-cpl1 test-fred-rsm-cpl3-iopl: \
+		test-fred-rsm.c $(LINK_SCRIPT) $(CRT_OBJS) $(MINILIB_OBJS)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $< -o $@ $(LDFLAGS)
 
 # Running
 QEMU_OPTS+=-device isa-debugcon,chardev=output -device isa-debug-exit,iobase=0xf4,iosize=0x4 -kernel
@@ -81,7 +99,172 @@ run-test-lkgs-disabled: test-lkgs
 	  grep -q "lkgs=0" $@.out && \
 	  grep -q "test-lkgs: PASS" $@.out)
 
-EXTRA_RUNS+=run-test-wrmsrns-disabled run-test-lkgs-disabled
+run-test-fred-msrs: test-fred-msrs
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "fred=1 vaddr_bits=57" $<.out && \
+	  grep -q "test-fred-msrs: PASS" $<.out)
+
+run-test-fred-msrs-la48: test-fred-msrs
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$@.out$(COMMA)id=output \
+		  -cpu max$(COMMA)-la57 \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "fred=1 vaddr_bits=48" $@.out && \
+	  grep -q "test-fred-msrs: PASS" $@.out)
+
+run-test-fred-msrs-disabled: test-fred-msrs
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$@.out$(COMMA)id=output \
+		  -cpu max$(COMMA)-fred \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "fred=0 vaddr_bits=57" $@.out && \
+	  grep -q "test-fred-msrs: PASS" $@.out)
+
+run-test-fred-delivery: test-fred-delivery
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-delivery: PASS" $<.out)
+
+run-test-erets: test-erets
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-erets: PASS" $<.out)
+
+run-test-eretu: test-eretu
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-eretu: PASS" $<.out)
+
+run-test-fred-syscall: test-fred-syscall
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-syscall: PASS" $<.out)
+
+run-test-fred-syscall-intel: test-fred-syscall
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$@.out$(COMMA)id=output \
+		  -cpu max$(COMMA)vendor=GenuineIntel \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-syscall: PASS" $@.out)
+
+run-test-fred-sysret: test-fred-sysret
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-sysret: PASS" $<.out)
+
+run-test-fred-sysret-intel: test-fred-sysret
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$@.out$(COMMA)id=output \
+		  -cpu max$(COMMA)vendor=GenuineIntel \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-sysret: PASS" $@.out)
+
+run-test-fred-far-xfer: test-fred-far-xfer
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-far-xfer: PASS" $<.out)
+
+run-test-fred-swapgs: test-fred-swapgs
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-swapgs: PASS" $<.out)
+
+run-test-fred-nmi: test-fred-nmi
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-nmi: PASS" $<.out)
+
+run-test-fred-rsm: test-fred-rsm
+	$(call run-test, $@, \
+	  $(QEMU) -machine pc$(COMMA)smm=off -monitor none -display none \
+		  -no-reboot -d cpu_reset -D $<.reset.log \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-rsm (cpl0-compat): valid RSM ok" $<.out && \
+	  ! grep -q "UNEXPECTED" $<.out && \
+	  grep -q "RSM shutdown due to invalid FRED state" $<.reset.log)
+
+run-test-fred-rsm-lma0: test-fred-rsm-lma0
+	$(call run-test, $@, \
+	  $(QEMU) -machine pc$(COMMA)smm=off -monitor none -display none \
+		  -no-reboot -d cpu_reset -D $<.reset.log \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-rsm (lma0): valid RSM ok" $<.out && \
+	  ! grep -q "UNEXPECTED" $<.out && \
+	  grep -q "RSM shutdown due to invalid FRED state" $<.reset.log)
+
+run-test-fred-rsm-cpl1: test-fred-rsm-cpl1
+	$(call run-test, $@, \
+	  $(QEMU) -machine pc$(COMMA)smm=off -monitor none -display none \
+		  -no-reboot -d cpu_reset -D $<.reset.log \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-rsm (cpl1): valid RSM ok" $<.out && \
+	  ! grep -q "UNEXPECTED" $<.out && \
+	  grep -q "RSM shutdown due to invalid FRED state" $<.reset.log)
+
+run-test-fred-rsm-cpl3-iopl: test-fred-rsm-cpl3-iopl
+	$(call run-test, $@, \
+	  $(QEMU) -machine pc$(COMMA)smm=off -monitor none -display none \
+		  -no-reboot -d cpu_reset -D $<.reset.log \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-rsm (cpl3-iopl): valid RSM ok" $<.out && \
+	  ! grep -q "UNEXPECTED" $<.out && \
+	  grep -q "RSM shutdown due to invalid FRED state" $<.reset.log)
+
+run-test-fred-triple-fault: test-fred-triple-fault
+	$(call run-test, $@, \
+	  $(QEMU) -monitor none -display none -no-reboot \
+		  -d cpu_reset -D $<.reset.log \
+		  -chardev file$(COMMA)path=$<.out$(COMMA)id=output \
+		  -cpu max \
+		  $(QEMU_OPTS) $< && \
+	  grep -q "test-fred-triple-fault: triggering" $<.out && \
+	  grep -q "Triple fault" $<.reset.log)
+
+EXTRA_RUNS+=run-test-wrmsrns-disabled run-test-lkgs-disabled \
+	run-test-fred-msrs-la48 run-test-fred-msrs-disabled \
+	run-test-fred-syscall-intel run-test-fred-sysret-intel \
+	run-test-fred-rsm-lma0 run-test-fred-rsm-cpl1 \
+	run-test-fred-rsm-cpl3-iopl
 
 ifeq ($(CONFIG_PLUGIN),y)
 run-plugin-patch-target-with-libpatch.so:		\
