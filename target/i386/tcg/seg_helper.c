@@ -2831,8 +2831,13 @@ void helper_lret_protected(CPUX86State *env, int shift, int addend)
     helper_ret_protected(env, shift, 0, addend, GETPC());
 }
 
-void helper_sysenter(CPUX86State *env)
+void helper_sysenter(CPUX86State *env, int next_eip_addend)
 {
+#ifdef TARGET_X86_64
+    if (env->hflags & HF_FRED_MASK) {
+        raise_fred_other(env, FRED_VECTOR_SYSENTER, next_eip_addend);
+    }
+#endif
     if (env->sysenter_cs == 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
     }

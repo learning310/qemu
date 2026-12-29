@@ -604,6 +604,10 @@ typedef enum X86Seg {
 #define FRED_EVENT_TYPE_SWEXC           6
 #define FRED_EVENT_TYPE_OTHER           7
 
+/* FRED EVENT_TYPE_OTHER vectors (Intel FRED Specification, Section 5.2.1) */
+#define FRED_VECTOR_SYSCALL             1
+#define FRED_VECTOR_SYSENTER            2
+
 /* FRED stack frame bit definitions */
 #define FRED_CS_SL_SHIFT                16
 #define FRED_CS_WFE                     (1ULL << 18)

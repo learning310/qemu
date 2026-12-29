@@ -69,6 +69,9 @@ G_NORETURN void raise_exception_err_ra(CPUX86State *env, int exception_index,
                                        int error_code, uintptr_t retaddr);
 G_NORETURN void raise_interrupt(CPUX86State *nenv, int intno, int next_eip_addend);
 G_NORETURN void raise_swexc(CPUX86State *env, int intno, int next_eip_addend);
+#ifdef TARGET_X86_64
+G_NORETURN void raise_fred_other(CPUX86State *env, int vector, int insn_len);
+#endif
 G_NORETURN void raise_db_exception(CPUX86State *env, uint64_t event_data,
                                    uintptr_t retaddr);
 G_NORETURN void handle_unaligned_access(CPUX86State *env, vaddr vaddr,

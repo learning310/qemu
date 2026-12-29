@@ -31,6 +31,14 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
 {
     int selector;
 
+#ifdef TARGET_X86_64
+    if (env->hflags & HF_FRED_MASK) {
+        if (!(env->hflags & HF_CS64_MASK)) {
+            raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
+        }
+        raise_fred_other(env, FRED_VECTOR_SYSCALL, next_eip_addend);
+    }
+#endif
     if (!(env->efer & MSR_EFER_SCE)) {
         raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
     }

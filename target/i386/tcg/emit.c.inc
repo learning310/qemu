@@ -4164,7 +4164,9 @@ static void gen_SYSCALL(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_SYSENTER(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_sysenter(tcg_env);
+    gen_update_cc_op(s);
+    gen_update_eip_cur(s);
+    gen_helper_sysenter(tcg_env, cur_insn_len_i32(s));
     s->base.is_jmp = DISAS_EOB_ONLY;
 }
 
