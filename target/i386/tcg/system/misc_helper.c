@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
 #include "qemu/main-loop.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -87,6 +88,10 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
             ((env->cr[0] ^ t0) & ~(CR0_TS_MASK | CR0_MP_MASK))) {
             cpu_vmexit(env, SVM_EXIT_CR0_SEL_WRITE, 0, GETPC());
         }
+        if ((env->cr[4] & CR4_FRED_MASK) &&
+            (!(t0 & CR0_PG_MASK) || !(t0 & CR0_PE_MASK))) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
         cpu_x86_update_cr0(env, t0);
         break;
     case 3:
@@ -110,6 +115,13 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
             (env->hflags & HF_CS64_MASK)) {
             raise_exception_ra(env, EXCP0D_GPF, GETPC());
         }
+        if ((t0 & CR4_FRED_MASK) &&
+            (!(env->hflags & HF_CS64_MASK) || !(t0 & CR4_PAE_MASK))) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
+        if ((env->cr[4] & CR4_FRED_MASK) && !(t0 & CR4_PAE_MASK)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
         cpu_x86_update_cr4(env, t0);
         break;
     case 8:
@@ -132,6 +144,14 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
         break;
     }
 }
+
+#ifdef TARGET_X86_64
+static bool is_max_canonical_addr(CPUX86State *env, uint64_t addr)
+{
+    uint32_t width = cpu_x86_virtual_addr_width(env);
+    return (uint64_t)sextract64(addr, 0, width) == addr;
+}
+#endif
 
 void helper_wrmsr(CPUX86State *env)
 {
@@ -189,6 +209,9 @@ void helper_wrmsr(CPUX86State *env)
             if (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_FFXSR) {
                 update_mask |= MSR_EFER_FFXSR;
             }
+            if ((env->cr[4] & CR4_FRED_MASK) && !(val & MSR_EFER_LME)) {
+                goto error;
+            }
             cpu_load_efer(env, (env->efer & ~update_mask) |
                           (val & update_mask));
         }
@@ -231,7 +254,77 @@ void helper_wrmsr(CPUX86State *env)
     case MSR_KERNELGSBASE:
         env->kernelgsbase = val;
         break;
+    case MSR_IA32_FRED_RSP0:
+    case MSR_IA32_FRED_RSP1:
+    case MSR_IA32_FRED_RSP2:
+    case MSR_IA32_FRED_RSP3:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED) ||
+            (val & 0x3fULL) || !is_max_canonical_addr(env, val)) {
+            goto error;
+        }
+        switch ((uint32_t)env->regs[R_ECX]) {
+        case MSR_IA32_FRED_RSP0:
+            env->fred_rsp0 = val;
+            break;
+        case MSR_IA32_FRED_RSP1:
+            env->fred_rsp1 = val;
+            break;
+        case MSR_IA32_FRED_RSP2:
+            env->fred_rsp2 = val;
+            break;
+        case MSR_IA32_FRED_RSP3:
+            env->fred_rsp3 = val;
+            break;
+        }
+        break;
+    case MSR_IA32_FRED_STKLVLS:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+            goto error;
+        }
+        env->fred_stklvls = val;
+        break;
+    case MSR_IA32_FRED_SSP1:
+    case MSR_IA32_FRED_SSP2:
+    case MSR_IA32_FRED_SSP3:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED) ||
+            (val & 0x7ULL) || !is_max_canonical_addr(env, val)) {
+            goto error;
+        }
+        switch ((uint32_t)env->regs[R_ECX]) {
+        case MSR_IA32_FRED_SSP1:
+            env->fred_ssp1 = val;
+            break;
+        case MSR_IA32_FRED_SSP2:
+            env->fred_ssp2 = val;
+            break;
+        case MSR_IA32_FRED_SSP3:
+            env->fred_ssp3 = val;
+            break;
+        }
+        break;
+    case MSR_IA32_FRED_CONFIG:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED) ||
+            (val & MSR_IA32_FRED_CONFIG_RESERVED_MASK) ||
+            !is_max_canonical_addr(env, val)) {
+            goto error;
+        }
+        env->fred_config = val;
+        break;
 #endif
+    case MSR_IA32_PL0_SSP:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED) &&
+            !(env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_CET_SHSTK)) {
+            goto error;
+        }
+        if ((val & 0x3ULL)
+#ifdef TARGET_X86_64
+            || !is_max_canonical_addr(env, val)
+#endif
+            ) {
+            goto error;
+        }
+        env->pl0_ssp = val;
+        break;
     case MSR_MTRRphysBase(0):
     case MSR_MTRRphysBase(1):
     case MSR_MTRRphysBase(2):
@@ -390,10 +483,71 @@ void helper_rdmsr(CPUX86State *env)
     case MSR_KERNELGSBASE:
         val = env->kernelgsbase;
         break;
+    case MSR_IA32_FRED_RSP0:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+            goto error;
+        }
+        val = env->fred_rsp0;
+        break;
+    case MSR_IA32_FRED_RSP1:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+            goto error;
+        }
+        val = env->fred_rsp1;
+        break;
+    case MSR_IA32_FRED_RSP2:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+            goto error;
+        }
+        val = env->fred_rsp2;
+        break;
+    case MSR_IA32_FRED_RSP3:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+            goto error;
+        }
+        val = env->fred_rsp3;
+        break;
+    case MSR_IA32_FRED_STKLVLS:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+            goto error;
+        }
+        val = env->fred_stklvls;
+        break;
+    case MSR_IA32_FRED_SSP1:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+            goto error;
+        }
+        val = env->fred_ssp1;
+        break;
+    case MSR_IA32_FRED_SSP2:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+            goto error;
+        }
+        val = env->fred_ssp2;
+        break;
+    case MSR_IA32_FRED_SSP3:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+            goto error;
+        }
+        val = env->fred_ssp3;
+        break;
+    case MSR_IA32_FRED_CONFIG:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+            goto error;
+        }
+        val = env->fred_config;
+        break;
     case MSR_TSC_AUX:
         val = env->tsc_aux;
         break;
 #endif
+    case MSR_IA32_PL0_SSP:
+        if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED) &&
+            !(env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_CET_SHSTK)) {
+            goto error;
+        }
+        val = env->pl0_ssp;
+        break;
     case MSR_SMI_COUNT:
         val = env->msr_smi_count;
         break;
@@ -503,6 +657,9 @@ void helper_rdmsr(CPUX86State *env)
     }
     env->regs[R_EAX] = (uint32_t)(val);
     env->regs[R_EDX] = (uint32_t)(val >> 32);
+    return;
+error:
+    raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
 }
 
 void helper_flush_page(CPUX86State *env, target_ulong addr)

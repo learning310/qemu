@@ -200,7 +200,8 @@ void cpu_x86_update_cr4(CPUX86State *env, target_ulong new_cr4)
     }
 
     /* Clear bits we're going to recompute.  */
-    hflags = env->hflags & ~(HF_OSFXSR_MASK | HF_SMAP_MASK | HF_UMIP_MASK);
+    hflags = env->hflags & ~(HF_OSFXSR_MASK | HF_SMAP_MASK | HF_UMIP_MASK |
+                             HF_FRED_MASK);
 
     /* SSE handling */
     if (!(env->features[FEAT_1_EDX] & CPUID_SSE)) {
@@ -232,6 +233,13 @@ void cpu_x86_update_cr4(CPUX86State *env, target_ulong new_cr4)
 
     if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_LAM)) {
         new_cr4 &= ~(target_ulong)CR4_LAM_SUP_MASK;
+    }
+
+    if (!(env->features[FEAT_7_1_EAX] & CPUID_7_1_EAX_FRED)) {
+        new_cr4 &= ~(target_ulong)CR4_FRED_MASK;
+    }
+    if (new_cr4 & CR4_FRED_MASK) {
+        hflags |= HF_FRED_MASK;
     }
 
     /*
