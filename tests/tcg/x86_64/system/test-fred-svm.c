@@ -25,6 +25,11 @@
 #define SVM_EXIT_EXCP_PF        0x04eULL
 #define NONCANON_48_ADDR        0x0001000000000000ULL
 #define SVM_INTERCEPT_VMRUN     (1ULL << 32)
+#define SVM_INTERCEPT_VMMCALL   (1ULL << 33)
+#define SVM_EXIT_VMMCALL        0x081ULL
+#define SVM_EVTINJ_VALID        (1U << 31)
+#define SVM_EVTINJ_TYPE_EXEPT   (3U << 8)
+#define SVM_EVTINJ_VALID_ERR    (1U << 11)
 
 #define UNMAPPED_ADDR           0x100000000ULL
 
@@ -138,6 +143,7 @@ static uint8_t scratch_stack[4096] __attribute__((aligned(64)));
 static struct fred_frame_raw captured_frame;
 static uint64_t resume_rsp;
 static uint64_t resume_rip;
+static bool l2_exit_on_fred;
 
 static inline uint64_t fred_ss_vector(uint64_t ss)
 {
@@ -179,6 +185,9 @@ fred_record_and_resume(uint64_t entry_rsp)
 
     captured_frame = *f;
     wrmsr(MSR_IA32_FRED_CONFIG, rdmsr(MSR_IA32_FRED_CONFIG) & ~3ULL);
+    if (l2_exit_on_fred) {
+        asm volatile("vmmcall");
+    }
 
     asm volatile(
         "movq %0, %%rsp\n"
@@ -401,6 +410,46 @@ int main(void)
     check(l2_vmcb.control.exit_code == SVM_EXIT_EXCP_GP &&
           l2_vmcb.control.exit_info_1 == 0,
           "Non-canonical FRED entry RIP on INT 0x80 sets #GP EXT=0");
+
+    /*
+     * Intel FRED Spec Section 5.2.1: the 64-bit error code slot in the FRED
+     * stack frame preserves all 32 bits of the exception error code.
+     */
+    captured_frame = (struct fred_frame_raw){ 0 };
+    l2_exit_on_fred = true;
+    l2_vmcb.control.intercept = SVM_INTERCEPT_VMRUN | SVM_INTERCEPT_VMMCALL;
+    l2_vmcb.control.intercept_exceptions = 0;
+    l2_vmcb.control.event_inj = SVM_EVTINJ_VALID | SVM_EVTINJ_TYPE_EXEPT |
+                                SVM_EVTINJ_VALID_ERR | 13U;
+    l2_vmcb.control.event_inj_err = 0x12345678U;
+    l2_vmcb.control.exit_code = 0;
+    l2_vmcb.save.rip = (uint64_t)l2_guest_code;
+    l2_vmcb.save.rsp = (uint64_t)(fred_stack0 + sizeof(fred_stack0));
+    asm volatile(
+        "pushq %%rbx\n"
+        "pushq %%rbp\n"
+        "pushq %%r12\n"
+        "pushq %%r13\n"
+        "pushq %%r14\n"
+        "pushq %%r15\n"
+        "movq %0, %%rax\n"
+        "vmload %%rax\n"
+        "vmrun %%rax\n"
+        "vmsave %%rax\n"
+        "popq %%r15\n"
+        "popq %%r14\n"
+        "popq %%r13\n"
+        "popq %%r12\n"
+        "popq %%rbp\n"
+        "popq %%rbx\n"
+        :
+        : "r"((uint64_t)&l2_vmcb)
+        : "rax", "rcx", "rdx", "rsi", "rdi",
+          "r8", "r9", "r10", "r11", "cc", "memory");
+    l2_exit_on_fred = false;
+    check(l2_vmcb.control.exit_code == SVM_EXIT_VMMCALL &&
+          captured_frame.err == 0x12345678ULL,
+          "FRED delivery preserves full 32-bit exception error code");
 
     if (test_failures) {
         ml_printf("test-fred-svm: FAILED (%d)\n", test_failures);
