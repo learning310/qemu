@@ -3184,7 +3184,7 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
 
         case 0xf8: /* swapgs */
 #ifdef TARGET_X86_64
-            if (CODE64(s)) {
+            if (CODE64(s) && !FRED(s)) {
                 if (check_cpl0(s)) {
                     tcg_gen_mov_tl(s->T0, cpu_seg_base[R_GS]);
                     tcg_gen_ld_tl(cpu_seg_base[R_GS], tcg_env,
