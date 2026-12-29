@@ -25,16 +25,10 @@
 G_NORETURN void helper_single_step(CPUX86State *env)
 {
 #ifndef CONFIG_USER_ONLY
-    CPUState *cs = env_cpu(env);
-    CPUWatchpoint *wp = cs->watchpoint_hit;
     uint32_t matched = 0;
 
-    check_hw_breakpoints(env, true, &matched);
-    if (wp && (wp->flags & BP_CPU)) {
-        cs->watchpoint_hit = NULL;
-        wp->flags &= ~BP_WATCHPOINT_HIT;
-        cpu_reset_interrupt(cs, CPU_INTERRUPT_DEBUG);
-    }
+    check_hw_breakpoints(env, true, false, &matched);
+    drop_pending_hw_watchpoints(env);
     env->dr[6] |= DR6_BS;
     raise_db_exception(env, matched | DR6_BS, 0);
 #else

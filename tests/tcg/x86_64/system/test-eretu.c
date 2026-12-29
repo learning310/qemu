@@ -841,6 +841,36 @@ static void test_eretu_single_step(void)
               last_r3_frame.edata == (DR6_BS | 1ULL) &&
               (dr6_val & (DR6_BS | 1ULL)) == (DR6_BS | 1ULL),
               "ERETU single-step merges DR0 watchpoint hit with BS");
+
+        /*
+         * 5) An instruction breakpoint (DR7_TYPE_BP_INST) on new_rip must not
+         * be merged into the single-step #DB raised by ERETU: new_rip has not
+         * been fetched/executed yet, and RF=1 also suppresses inst BPs.
+         */
+        f = (struct fred_frame){
+            .rip = sym_addr_r3_nop_int42(),
+            .cs = EGDT_STAR_CS64,
+            .rflags = 0x2ULL | RFLAGS_TF | RFLAGS_RF,
+            .rsp = ustack,
+            .ss = EGDT_STAR_SS | FRED_SS_SWEVENT,
+        };
+        asm volatile(
+            "movq %0, %%dr0\n"
+            "xorq %%rax, %%rax\n"
+            "movq %%rax, %%dr6\n"
+            "movq $0x2, %%rax\n"
+            "movq %%rax, %%dr7\n"
+            :
+            : "r"(sym_addr_r3_nop_int42())
+            : "rax", "memory");
+        run_eretu_to_user(&f, false);
+        asm volatile("movq %%dr6, %0" : "=r"(dr6_val));
+        asm volatile("xorq %%rax, %%rax; movq %%rax, %%dr7" : : : "rax");
+        check(r3_event_count == 1 &&
+              fred_ss_vector(last_r3_frame.ss) == VEC_DB &&
+              last_r3_frame.edata == DR6_BS &&
+              (dr6_val & 0xfULL) == 0,
+              "ERETU single-step does not merge inst BP at new_rip");
     }
 }
 
