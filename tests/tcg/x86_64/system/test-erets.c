@@ -755,6 +755,7 @@ static void test_erets_old_tf(void)
               last_frame.edata == (DR6_BS | 1ULL) &&
               (dr6_val & (DR6_BS | 1ULL)) == (DR6_BS | 1ULL),
               "ERETS single-step merges DR0 watchpoint hit with BS");
+
     }
 
     /*
@@ -795,6 +796,57 @@ static void test_erets_old_tf(void)
     }
 }
 
+
+static void test_erets_single_step_inst_bp(void)
+{
+    struct fred_frame f = { 0 };
+    uint64_t saved_rsp = 0;
+    uint64_t dr6_val = 0;
+
+    set_fred_csl(0);
+    ring0_use_erets = true;
+    ud2_skip_len = 0;
+
+    /*
+     * Instruction breakpoint (DR7_TYPE_BP_INST) on new_rip must not be
+     * merged into the single-step #DB raised by ERETS.
+     */
+    f.cs = SEL_KCODE;
+    f.rflags = 0x2ULL | RFLAGS_TF | (1ULL << 16); /* TF | RF */
+    f.ss = SEL_KDATA | FRED_SS_SWEVENT;
+    last_frame.ss = 0;
+    last_frame.edata = 0;
+    asm volatile(
+        "movq %%rsp, %0\n"
+        "leaq 2f(%%rip), %%rax\n"
+        "movq %%rax, fred_fixup_rip(%%rip)\n"
+        "leaq 1f(%%rip), %%rax\n"
+        "movq %%rax, %%dr0\n"
+        "xorq %%rcx, %%rcx\n"
+        "movq %%rcx, %%dr6\n"
+        "movq $0x2, %%rcx\n"
+        "movq %%rcx, %%dr7\n"
+        "movq %%rax, 8(%1)\n"
+        "movq %%rsp, 32(%1)\n"
+        "movq %1, %%rsp\n"
+        ".byte 0xf2, 0x0f, 0x01, 0xca\n" /* erets */
+        "1:\n"
+        "nop\n"
+        "2:\n"
+        "movq %0, %%rsp\n"
+        "movq $0, fred_fixup_rip(%%rip)\n"
+        : "+m"(saved_rsp)
+        : "r"(&f)
+        : "rax", "rcx", "cc", "memory");
+    asm volatile("movq %%dr6, %0" : "=r"(dr6_val));
+    asm volatile("xorq %%rax, %%rax; movq %%rax, %%dr7" : : : "rax");
+    ring0_use_erets = false;
+    check(fred_ss_vector(last_frame.ss) == 1 &&
+          last_frame.edata == DR6_BS &&
+          (dr6_val & 0xfULL) == 0,
+          "ERETS single-step does not merge inst BP at new_rip");
+}
+
 int main(void)
 {
     uint64_t orig_cr4;
@@ -808,6 +860,7 @@ int main(void)
     test_erets_validation_and_csl_clamp();
     test_erets_sti_and_single_step();
     test_erets_old_tf();
+    test_erets_single_step_inst_bp();
 
     check(write_cr4_safe(orig_cr4 & ~CR4_FRED, &err) == -1,
           "Disable CR4.FRED");

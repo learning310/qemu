@@ -166,7 +166,7 @@ void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7)
 }
 
 bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update,
-                          uint32_t *matched_out)
+                          bool check_inst_bp, uint32_t *matched_out)
 {
     target_ulong dr6;
     uint32_t matched = 0;
@@ -180,7 +180,7 @@ bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update,
 
         switch (hw_breakpoint_type(env->dr[7], reg)) {
         case DR7_TYPE_BP_INST:
-            if (env->dr[reg] == env->eip) {
+            if (check_inst_bp && env->dr[reg] == env->eip) {
                 bp_match = true;
             }
             break;
@@ -242,7 +242,7 @@ void breakpoint_handler(CPUState *cs)
     if (cs->watchpoint_hit) {
         if (cs->watchpoint_hit->flags & BP_CPU) {
             cs->watchpoint_hit = NULL;
-            if (check_hw_breakpoints(env, false, &matched)) {
+            if (check_hw_breakpoints(env, false, false, &matched)) {
                 /*
                  * FIXME: #DB should be delayed by one instruction if
                  * INHIBIT_IRQ is set (STI cannot trigger a watchpoint).
@@ -256,7 +256,7 @@ void breakpoint_handler(CPUState *cs)
         }
     } else {
         if (cpu_breakpoint_test(cs, env->eip, BP_CPU)) {
-            check_hw_breakpoints(env, true, &matched);
+            check_hw_breakpoints(env, true, true, &matched);
             raise_db_exception(env, matched, 0);
         }
     }
