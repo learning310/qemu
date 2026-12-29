@@ -21,7 +21,9 @@
 #define FRED_EVENT_HWEXC        3
 #define FRED_SS_NESTED          (1ULL << 58)
 
+#define SVM_EXIT_EXCP_GP        0x04dULL
 #define SVM_EXIT_EXCP_PF        0x04eULL
+#define NONCANON_48_ADDR        0x0001000000000000ULL
 #define SVM_INTERCEPT_VMRUN     (1ULL << 32)
 #define SVM_INTERCEPT_VMMCALL   (1ULL << 33)
 #define SVM_EXIT_VMMCALL        0x081ULL
@@ -209,10 +211,14 @@ asm(
     "l2_guest_code:\n"
     "    ud2\n"
     "    vmmcall\n"
+    "l2_guest_int80:\n"
+    "    int $0x80\n"
+    "    vmmcall\n"
 );
 
 extern char fred_svm_entry[];
 extern char l2_guest_code[];
+extern char l2_guest_int80[];
 
 int main(void)
 {
@@ -334,6 +340,76 @@ int main(void)
           "L1 post-VMEXIT #UD vector == 6");
     check((captured_frame.ss & FRED_SS_NESTED) == 0,
           "L1 post-VMEXIT #UD has nested == 0 (in_fred_delivery not leaked)");
+
+    /*
+     * Intel FRED Spec Section 5.4: a #GP from non-canonical FRED entry RIP
+     * must set error code EXT=1 for hardware exceptions and EXT=0 for
+     * software interrupts (INT n). Use a 57-bit-canonical but 48-bit-
+     * non-canonical address so WRMSR succeeds under -cpu max while 4-level
+     * paging rejects new_rip during FRED delivery.
+     */
+    wrmsr(MSR_IA32_FRED_CONFIG, NONCANON_48_ADDR);
+    l2_vmcb.control.intercept_exceptions = (1U << 13); /* #GP */
+    l2_vmcb.save.rsp = (uint64_t)(fred_stack0 + sizeof(fred_stack0));
+
+    /* Hardware exception (#UD) -> #GP(1) */
+    l2_vmcb.control.exit_code = 0;
+    l2_vmcb.control.exit_info_1 = ~0ULL;
+    l2_vmcb.save.rip = (uint64_t)l2_guest_code;
+    asm volatile(
+        "pushq %%rbx\n"
+        "pushq %%rbp\n"
+        "pushq %%r12\n"
+        "pushq %%r13\n"
+        "pushq %%r14\n"
+        "pushq %%r15\n"
+        "movq %0, %%rax\n"
+        "vmload %%rax\n"
+        "vmrun %%rax\n"
+        "vmsave %%rax\n"
+        "popq %%r15\n"
+        "popq %%r14\n"
+        "popq %%r13\n"
+        "popq %%r12\n"
+        "popq %%rbp\n"
+        "popq %%rbx\n"
+        :
+        : "r"((uint64_t)&l2_vmcb)
+        : "rax", "rcx", "rdx", "rsi", "rdi",
+          "r8", "r9", "r10", "r11", "cc", "memory");
+    check(l2_vmcb.control.exit_code == SVM_EXIT_EXCP_GP &&
+          l2_vmcb.control.exit_info_1 == 1,
+          "Non-canonical FRED entry RIP on #UD sets #GP EXT=1");
+
+    /* Software interrupt (INT 0x80) -> #GP(0) */
+    l2_vmcb.control.exit_code = 0;
+    l2_vmcb.control.exit_info_1 = ~0ULL;
+    l2_vmcb.save.rip = (uint64_t)l2_guest_int80;
+    asm volatile(
+        "pushq %%rbx\n"
+        "pushq %%rbp\n"
+        "pushq %%r12\n"
+        "pushq %%r13\n"
+        "pushq %%r14\n"
+        "pushq %%r15\n"
+        "movq %0, %%rax\n"
+        "vmload %%rax\n"
+        "vmrun %%rax\n"
+        "vmsave %%rax\n"
+        "popq %%r15\n"
+        "popq %%r14\n"
+        "popq %%r13\n"
+        "popq %%r12\n"
+        "popq %%rbp\n"
+        "popq %%rbx\n"
+        :
+        : "r"((uint64_t)&l2_vmcb)
+        : "rax", "rcx", "rdx", "rsi", "rdi",
+          "r8", "r9", "r10", "r11", "cc", "memory");
+    wrmsr(MSR_IA32_FRED_CONFIG, (uint64_t)fred_svm_entry);
+    check(l2_vmcb.control.exit_code == SVM_EXIT_EXCP_GP &&
+          l2_vmcb.control.exit_info_1 == 0,
+          "Non-canonical FRED entry RIP on INT 0x80 sets #GP EXT=0");
 
     /*
      * Intel FRED Spec Rev 9.0 Section 5.2.1: the 64-bit error code slot in
