@@ -1080,6 +1080,212 @@ static void do_interrupt64(CPUX86State *env, int intno, int is_int,
                    e2);
     env->eip = offset;
 }
+
+static inline bool is_canonical_addr(CPUX86State *env, uint64_t addr)
+{
+    int shift = (get_pg_mode(env) & PG_MODE_LA57) ? 56 : 47;
+    int64_t sext = (int64_t)addr >> shift;
+    return sext == 0 || sext == -1;
+}
+
+static uint64_t fred_rsp_for_level(CPUX86State *env, unsigned int level)
+{
+    switch (level) {
+    case 0:
+        return env->fred_rsp0;
+    case 1:
+        return env->fred_rsp1;
+    case 2:
+        return env->fred_rsp2;
+    case 3:
+        return env->fred_rsp3;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+/*
+ * 64-bit FRED event delivery (Intel FRED Specification, Section 5 and
+ * Appendix A.1).
+ */
+static void do_interrupt64_fred(CPUX86State *env, int intno, int error_code,
+                                target_ulong next_eip)
+{
+    uint8_t event_type = env->fred_event_type;
+    uint8_t insn_len = env->fred_insn_len;
+    uint64_t event_data = 0;
+    uint32_t old_cpl = env->hflags & HF_CPL_MASK;
+    uint32_t old_csl = (old_cpl == 3) ? 0 :
+        (env->fred_config & MSR_IA32_FRED_CONFIG_CSL_MASK);
+    bool nested = env->in_fred_delivery;
+    bool is_df = (event_type == FRED_EVENT_TYPE_HWEXC && intno == EXCP08_DBLE);
+    bool is_sw = (event_type == FRED_EVENT_TYPE_SWINT ||
+                  event_type == FRED_EVENT_TYPE_PRIV_SWEXC ||
+                  event_type == FRED_EVENT_TYPE_SWEXC ||
+                  event_type == FRED_EVENT_TYPE_OTHER);
+    int ext_err = (event_type == FRED_EVENT_TYPE_EXTINT ||
+                   event_type == FRED_EVENT_TYPE_NMI ||
+                   event_type == FRED_EVENT_TYPE_HWEXC ||
+                   event_type == FRED_EVENT_TYPE_PRIV_SWEXC) ? 1 : 0;
+    uint64_t old_rip, old_cs, old_rflags, old_rsp, old_ss;
+    uint64_t pushed_err = 0;
+    uint64_t new_rip, new_rsp;
+    unsigned int event_sl, new_csl;
+    StackAccess sa;
+
+    /*
+     * Per FRED Specification Section 5.2.1 footnote 2, delivery of software
+     * events clears STI blocking even if delivery itself faults.  Completed
+     * software interrupt/exception instructions also clear RFLAGS.RF.
+     */
+    if (is_sw) {
+        env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+        env->hflags2 &= ~HF2_STI_INHIBIT_MASK;
+        env->eflags &= ~HF_RF_MASK;
+    }
+
+    old_rip = is_sw ? next_eip : env->eip;
+    if (!(env->hflags & HF_CS64_MASK)) {
+        old_rip = (uint32_t)old_rip;
+    }
+
+    old_rflags = cpu_compute_eflags(env);
+    if (event_type == FRED_EVENT_TYPE_HWEXC &&
+        (exception_is_fault(intno) ||
+         (intno == EXCP01_DB && (env->fred_event_data & DR6_BD)))) {
+        old_rflags |= RF_MASK;
+    }
+
+    old_rsp = env->regs[R_ESP];
+    old_cs = (env->segs[R_CS].selector & 0xffffULL) |
+             ((uint64_t)old_csl << FRED_CS_SL_SHIFT);
+
+    old_ss = env->segs[R_SS].selector & 0xffffULL;
+    if (!is_sw && (env->hflags2 & HF2_STI_INHIBIT_MASK)) {
+        old_ss |= FRED_SS_STI;
+    }
+    if (event_type == FRED_EVENT_TYPE_SWINT ||
+        event_type == FRED_EVENT_TYPE_OTHER) {
+        old_ss |= FRED_SS_SWEVENT;
+    }
+    if (event_type == FRED_EVENT_TYPE_NMI) {
+        old_ss |= FRED_SS_NMI;
+    }
+    old_ss |= (uint64_t)(intno & 0xff) << FRED_SS_VECTOR_SHIFT;
+    old_ss |= (uint64_t)(event_type & 0xf) << FRED_SS_TYPE_SHIFT;
+    if (env->hflags & HF_CS64_MASK) {
+        old_ss |= FRED_SS_L;
+    }
+    if (nested && !is_df) {
+        old_ss |= FRED_SS_NESTED;
+    }
+    if (is_sw) {
+        old_ss |= (uint64_t)(insn_len & 0xf) << FRED_SS_INSNLEN_SHIFT;
+    }
+
+    if (event_type == FRED_EVENT_TYPE_HWEXC) {
+        if (intno == EXCP0E_PAGE) {
+            event_data = env->cr[2];
+        } else if (intno == EXCP01_DB) {
+            event_data = env->fred_event_data;
+        }
+        if (exception_has_error_code(intno)) {
+            pushed_err = (uint16_t)error_code;
+        }
+    }
+
+    /*
+     * Mark in-delivery before any check or memory write that can raise a
+     * nested fault. All architectural register updates are deferred until
+     * after the stack frame is written so faults leave prior state intact.
+     */
+    env->in_fred_delivery = true;
+
+    new_rip = env->fred_config & MSR_IA32_FRED_CONFIG_ENTRY_MASK;
+    if (old_cpl == 0) {
+        new_rip += 256;
+    }
+    if (!is_canonical_addr(env, new_rip)) {
+        raise_exception_err(env, EXCP0D_GPF, 0);
+    }
+
+    if (old_cpl == 3 && !nested && !is_df) {
+        event_sl = 0;
+    } else if (event_type == FRED_EVENT_TYPE_EXTINT) {
+        event_sl = (env->fred_config & MSR_IA32_FRED_CONFIG_INT_STKLVL_MASK) >>
+                   MSR_IA32_FRED_CONFIG_INT_STKLVL_SHIFT;
+    } else if (event_type == FRED_EVENT_TYPE_HWEXC ||
+               event_type == FRED_EVENT_TYPE_SWEXC ||
+               event_type == FRED_EVENT_TYPE_PRIV_SWEXC ||
+               event_type == FRED_EVENT_TYPE_NMI) {
+        event_sl = (intno < 32) ?
+                   ((env->fred_stklvls >> (2 * intno)) & 3) : 0;
+    } else {
+        event_sl = 0;
+    }
+    new_csl = MAX(event_sl, old_csl);
+
+    if (old_cpl == 3 || new_csl > old_csl) {
+        new_rsp = fred_rsp_for_level(env, new_csl);
+    } else {
+        new_rsp = (old_rsp - (env->fred_config &
+                              MSR_IA32_FRED_CONFIG_REDZONE_MASK)) & ~0x3fULL;
+    }
+
+    if (!is_canonical_addr(env, new_rsp - 64) ||
+        !is_canonical_addr(env, new_rsp - 8)) {
+        raise_exception_err(env, EXCP0C_STACK, ext_err);
+    }
+
+    sa.env = env;
+    sa.ra = 0;
+    /* FRED stack writes always use 64-bit supervisor mode with AC=0 */
+    sa.mmu_index = (env->hflags & HF_SMAP_MASK) ?
+                   MMU_KSMAP64_IDX : MMU_KNOSMAP64_IDX;
+    sa.sp = new_rsp;
+    sa.sp_mask = -1;
+    sa.ss_base = 0;
+
+    pushq(&sa, 0);
+    pushq(&sa, event_data);
+    pushq(&sa, old_ss);
+    pushq(&sa, old_rsp);
+    pushq(&sa, old_rflags);
+    pushq(&sa, old_cs);
+    pushq(&sa, old_rip);
+    pushq(&sa, pushed_err);
+
+    if (old_cpl == 3) {
+        uint16_t cs_sel = (env->star >> 32) & 0xfffc;
+        uint16_t ss_sel = cs_sel + 8;
+        target_ulong old_gs_base = env->segs[R_GS].base;
+
+        cpu_x86_load_seg_cache(env, R_CS, cs_sel,
+                               0, 0xffffffff,
+                               DESC_G_MASK | DESC_P_MASK | DESC_S_MASK |
+                               DESC_CS_MASK | DESC_R_MASK | DESC_A_MASK |
+                               DESC_L_MASK);
+        cpu_x86_load_seg_cache(env, R_SS, ss_sel,
+                               0, 0xffffffff,
+                               DESC_G_MASK | DESC_B_MASK | DESC_P_MASK |
+                               DESC_S_MASK | DESC_W_MASK | DESC_A_MASK);
+        env->segs[R_GS].base = env->kernelgsbase;
+        env->kernelgsbase = old_gs_base;
+    }
+
+    env->eip = new_rip;
+    env->regs[R_ESP] = sa.sp;
+    cpu_load_eflags(env, 0x2, ~0);
+    env->fred_config = (env->fred_config & ~MSR_IA32_FRED_CONFIG_CSL_MASK) |
+                       new_csl;
+
+    env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+    env->hflags2 &= ~HF2_STI_INHIBIT_MASK;
+    if (event_type == FRED_EVENT_TYPE_NMI) {
+        env->hflags2 |= HF2_NMI_MASK;
+    }
+    env->in_fred_delivery = false;
+}
 #endif /* TARGET_X86_64 */
 
 void HELPER(sysret)(CPUX86State *env, int dflag)
@@ -1251,7 +1457,11 @@ void do_interrupt_all(X86CPU *cpu, int intno, int is_int,
 #endif
 #ifdef TARGET_X86_64
         if (env->hflags & HF_LMA_MASK) {
-            do_interrupt64(env, intno, is_int, error_code, next_eip, is_hw);
+            if (env->hflags & HF_FRED_MASK) {
+                do_interrupt64_fred(env, intno, error_code, next_eip);
+            } else {
+                do_interrupt64(env, intno, is_int, error_code, next_eip, is_hw);
+            }
         } else
 #endif
         {
