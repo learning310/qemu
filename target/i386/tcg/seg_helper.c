@@ -622,7 +622,7 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
 
     if (new_trap) {
         env->dr[6] |= DR6_BT;
-        raise_exception_ra(env, EXCP01_DB, retaddr);
+        raise_db_exception(env, 0, retaddr);
     }
 }
 

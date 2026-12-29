@@ -256,6 +256,7 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
                                                   ));
 
     env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+    env->hflags2 &= ~HF2_STI_INHIBIT_MASK;
     if (x86_ldl_phys(cs, env->vm_vmcb +
                 offsetof(struct vmcb, control.int_state)) &
                  SVM_INTERRUPT_SHADOW_MASK) {
@@ -429,6 +430,9 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
             env->error_code = event_inj_err;
             env->exception_is_int = 0;
             env->exception_next_eip = -1;
+            env->fred_event_type = FRED_EVENT_TYPE_EXTINT;
+            env->fred_insn_len = 0;
+            env->fred_event_data = 0;
             qemu_log_mask(CPU_LOG_TB_IN_ASM, "INTR");
             /* XXX: is it always correct? */
             do_interrupt_x86_hardirq(env, vector, 1);
@@ -438,6 +442,9 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
             env->error_code = event_inj_err;
             env->exception_is_int = 0;
             env->exception_next_eip = env->eip;
+            env->fred_event_type = FRED_EVENT_TYPE_NMI;
+            env->fred_insn_len = 0;
+            env->fred_event_data = 0;
             qemu_log_mask(CPU_LOG_TB_IN_ASM, "NMI");
             cpu_loop_exit(cs);
             break;
@@ -449,6 +456,9 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
             env->error_code = event_inj_err;
             env->exception_is_int = 0;
             env->exception_next_eip = -1;
+            env->fred_event_type = FRED_EVENT_TYPE_HWEXC;
+            env->fred_insn_len = 0;
+            env->fred_event_data = 0;
             qemu_log_mask(CPU_LOG_TB_IN_ASM, "EXEPT");
             cpu_loop_exit(cs);
             break;
@@ -457,6 +467,9 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
             env->error_code = event_inj_err;
             env->exception_is_int = 1;
             env->exception_next_eip = env->eip;
+            env->fred_event_type = FRED_EVENT_TYPE_SWINT;
+            env->fred_insn_len = 0;
+            env->fred_event_data = 0;
             qemu_log_mask(CPU_LOG_TB_IN_ASM, "SOFT");
             cpu_loop_exit(cs);
             break;
@@ -762,6 +775,7 @@ void do_vmexit(CPUX86State *env)
                  env->vm_vmcb + offsetof(struct vmcb, control.int_state),
                  SVM_INTERRUPT_SHADOW_MASK);
         env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+        env->hflags2 &= ~HF2_STI_INHIBIT_MASK;
     } else {
         x86_stl_phys(cs,
                  env->vm_vmcb + offsetof(struct vmcb, control.int_state), 0);
@@ -925,6 +939,9 @@ void do_vmexit(CPUX86State *env)
      */
     if ((env->eflags & TF_MASK) != 0) {
         env->dr[6] |= DR6_BS;
+        env->fred_event_type = FRED_EVENT_TYPE_HWEXC;
+        env->fred_insn_len = 0;
+        env->fred_event_data = DR6_BS;
         do_interrupt_all(X86_CPU(cs), EXCP01_DB, 0, 0, env->eip, 0);
     }
 }

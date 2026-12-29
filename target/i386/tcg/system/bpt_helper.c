@@ -165,9 +165,11 @@ void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7)
     env->hflags = (env->hflags & ~HF_IOBPT_MASK) | iobpt;
 }
 
-bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update)
+bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update,
+                          uint32_t *matched_out)
 {
     target_ulong dr6;
+    uint32_t matched = 0;
     int reg;
     bool hit_enabled = false;
 
@@ -193,6 +195,7 @@ bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update)
             break;
         }
         if (bp_match || wp_match) {
+            matched |= 1U << reg;
             dr6 |= 1 << reg;
             if (hw_breakpoint_enabled(env->dr[7], reg)) {
                 hit_enabled = true;
@@ -204,6 +207,10 @@ bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update)
         env->dr[6] = dr6;
     }
 
+    if (matched_out) {
+        *matched_out = matched;
+    }
+
     return hit_enabled;
 }
 
@@ -211,26 +218,27 @@ void breakpoint_handler(CPUState *cs)
 {
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
+    uint32_t matched = 0;
 
     if (cs->watchpoint_hit) {
         if (cs->watchpoint_hit->flags & BP_CPU) {
             cs->watchpoint_hit = NULL;
-            if (check_hw_breakpoints(env, false)) {
+            if (check_hw_breakpoints(env, false, &matched)) {
                 /*
                  * FIXME: #DB should be delayed by one instruction if
                  * INHIBIT_IRQ is set (STI cannot trigger a watchpoint).
                  * The delayed #DB should also fuse with one generated
                  * by ICEBP (aka INT1).
                  */
-                raise_exception(env, EXCP01_DB);
+                raise_db_exception(env, matched, 0);
             } else {
                 cpu_loop_exit_noexc(cs);
             }
         }
     } else {
         if (cpu_breakpoint_test(cs, env->eip, BP_CPU)) {
-            check_hw_breakpoints(env, true);
-            raise_exception(env, EXCP01_DB);
+            check_hw_breakpoints(env, true, &matched);
+            raise_db_exception(env, matched, 0);
         }
     }
 }
@@ -248,7 +256,7 @@ target_ulong helper_get_dr(CPUX86State *env, int reg)
     if (env->dr[7] & DR7_GD) {
         env->dr[7] &= ~DR7_GD;
         env->dr[6] |= DR6_BD;
-        raise_exception_ra(env, EXCP01_DB, GETPC());
+        raise_db_exception(env, DR6_BD, GETPC());
     }
 
     return env->dr[reg];
@@ -267,7 +275,7 @@ void helper_set_dr(CPUX86State *env, int reg, target_ulong t0)
     if (env->dr[7] & DR7_GD) {
         env->dr[7] &= ~DR7_GD;
         env->dr[6] |= DR6_BD;
-        raise_exception_ra(env, EXCP01_DB, GETPC());
+        raise_db_exception(env, DR6_BD, GETPC());
     }
 
     if (reg < 4) {
@@ -312,6 +320,6 @@ void helper_bpt_io(CPUX86State *env, uint32_t port,
     if (hit) {
         env->dr[6] = (env->dr[6] & ~0xf) | hit;
         env->eip = next_eip;
-        raise_exception(env, EXCP01_DB);
+        raise_db_exception(env, hit, 0);
     }
 }

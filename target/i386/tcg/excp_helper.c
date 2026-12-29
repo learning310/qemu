@@ -32,6 +32,12 @@ G_NORETURN void helper_raise_interrupt(CPUX86State *env, int intno,
     raise_interrupt(env, intno, next_eip_addend);
 }
 
+G_NORETURN void helper_raise_swexc(CPUX86State *env, int intno,
+                                   int next_eip_addend)
+{
+    raise_swexc(env, intno, next_eip_addend);
+}
+
 G_NORETURN void helper_raise_exception(CPUX86State *env, int exception_index)
 {
     raise_exception(env, exception_index);
@@ -92,15 +98,25 @@ static G_NORETURN
 void raise_interrupt2(CPUX86State *env, int intno,
                       int is_int, int error_code,
                       int next_eip_addend,
+                      uint8_t event_type,
+                      uint8_t insn_len,
+                      uint64_t event_data,
                       uintptr_t retaddr)
 {
     CPUState *cs = env_cpu(env);
     uint64_t last_pc = env->eip + env->segs[R_CS].base;
 
     if (!is_int) {
+        int orig_intno = intno;
+
         cpu_svm_check_intercept_param(env, SVM_EXIT_EXCP_BASE + intno,
                                       error_code, retaddr);
         intno = check_exception(env, intno, &error_code, retaddr);
+        if (intno != orig_intno) {
+            event_type = FRED_EVENT_TYPE_HWEXC;
+            insn_len = 0;
+            event_data = 0;
+        }
     } else {
         cpu_svm_check_intercept_param(env, SVM_EXIT_SWINT, 0, retaddr);
     }
@@ -109,6 +125,9 @@ void raise_interrupt2(CPUX86State *env, int intno,
     env->error_code = error_code;
     env->exception_is_int = is_int;
     env->exception_next_eip = env->eip + next_eip_addend;
+    env->fred_event_type = event_type;
+    env->fred_insn_len = insn_len;
+    env->fred_event_data = event_data;
     qemu_plugin_vcpu_exception_cb(cs, last_pc);
     cpu_loop_exit_restore(cs, retaddr);
 }
@@ -117,33 +136,51 @@ void raise_interrupt2(CPUX86State *env, int intno,
 
 G_NORETURN void raise_interrupt(CPUX86State *env, int intno, int next_eip_addend)
 {
-    raise_interrupt2(env, intno, 1, 0, next_eip_addend, 0);
+    raise_interrupt2(env, intno, 1, 0, next_eip_addend,
+                     FRED_EVENT_TYPE_SWINT, next_eip_addend, 0, 0);
+}
+
+G_NORETURN void raise_swexc(CPUX86State *env, int intno, int next_eip_addend)
+{
+    raise_interrupt2(env, intno, 1, 0, next_eip_addend,
+                     FRED_EVENT_TYPE_SWEXC, next_eip_addend, 0, 0);
+}
+
+G_NORETURN void raise_db_exception(CPUX86State *env, uint64_t event_data,
+                                   uintptr_t retaddr)
+{
+    raise_interrupt2(env, EXCP01_DB, 0, 0, 0,
+                     FRED_EVENT_TYPE_HWEXC, 0, event_data, retaddr);
 }
 
 G_NORETURN void raise_exception_err(CPUX86State *env, int exception_index,
                                     int error_code)
 {
-    raise_interrupt2(env, exception_index, 0, error_code, 0, 0);
+    raise_interrupt2(env, exception_index, 0, error_code, 0,
+                     FRED_EVENT_TYPE_HWEXC, 0, 0, 0);
 }
 
 G_NORETURN void raise_exception_err_ra(CPUX86State *env, int exception_index,
                                        int error_code, uintptr_t retaddr)
 {
-    raise_interrupt2(env, exception_index, 0, error_code, 0, retaddr);
+    raise_interrupt2(env, exception_index, 0, error_code, 0,
+                     FRED_EVENT_TYPE_HWEXC, 0, 0, retaddr);
 }
 
 G_NORETURN void raise_exception(CPUX86State *env, int exception_index)
 {
-    raise_interrupt2(env, exception_index, 0, 0, 0, 0);
+    raise_interrupt2(env, exception_index, 0, 0, 0,
+                     FRED_EVENT_TYPE_HWEXC, 0, 0, 0);
 }
 
 G_NORETURN void raise_exception_ra(CPUX86State *env, int exception_index,
                                    uintptr_t retaddr)
 {
-    raise_interrupt2(env, exception_index, 0, 0, 0, retaddr);
+    raise_interrupt2(env, exception_index, 0, 0, 0,
+                     FRED_EVENT_TYPE_HWEXC, 0, 0, retaddr);
 }
 
-G_NORETURN void helper_icebp(CPUX86State *env)
+G_NORETURN void helper_icebp(CPUX86State *env, int next_eip_addend)
 {
     CPUState *cs = env_cpu(env);
 
@@ -159,7 +196,13 @@ G_NORETURN void helper_icebp(CPUX86State *env)
     cs->exception_index = EXCP01_DB;
     env->error_code = 0;
     env->exception_is_int = 0;
-    env->exception_next_eip = env->eip;
+    env->exception_next_eip = env->eip + next_eip_addend;
+    env->fred_event_type = FRED_EVENT_TYPE_PRIV_SWEXC;
+    env->fred_insn_len = next_eip_addend;
+    env->fred_event_data = 0;
+    if (!(env->hflags & HF_FRED_MASK)) {
+        env->eip = env->exception_next_eip;
+    }
     cpu_loop_exit(cs);
 }
 

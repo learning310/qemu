@@ -206,6 +206,11 @@ typedef struct DisasContext {
 #else
 #define LMA(S)    false
 #endif
+#if defined(TARGET_X86_64) && !defined(CONFIG_USER_ONLY)
+#define FRED(S)   (((S)->flags & HF_FRED_MASK) != 0)
+#else
+#define FRED(S)   false
+#endif
 
 #ifdef TARGET_X86_64
 #define REX_PREFIX(S)  (((S)->prefix & PREFIX_REX) != 0)
@@ -689,6 +694,14 @@ static void gen_reset_hflag(DisasContext *s, uint32_t mask)
         tcg_gen_st_i32(t, tcg_env, offsetof(CPUX86State, hflags));
         s->flags &= ~mask;
     }
+}
+
+static void gen_reset_hflag2(uint32_t mask)
+{
+    TCGv_i32 t = tcg_temp_new_i32();
+    tcg_gen_ld_i32(t, tcg_env, offsetof(CPUX86State, hflags2));
+    tcg_gen_andi_i32(t, t, ~mask);
+    tcg_gen_st_i32(t, tcg_env, offsetof(CPUX86State, hflags2));
 }
 
 static void gen_set_eflags(DisasContext *s, target_ulong mask)
@@ -1989,6 +2002,7 @@ gen_eob(DisasContext *s, int mode)
     inhibit_reset = false;
     if (s->flags & HF_INHIBIT_IRQ_MASK) {
         gen_reset_hflag(s, HF_INHIBIT_IRQ_MASK);
+        gen_reset_hflag2(HF2_STI_INHIBIT_MASK);
         inhibit_reset = true;
     } else if (mode == DISAS_EOB_INHIBIT_IRQ) {
         gen_set_hflag(s, HF_INHIBIT_IRQ_MASK);
