@@ -192,6 +192,7 @@ typedef enum X86Seg {
 #define HF_UMIP_SHIFT       27 /* CR4.UMIP */
 #define HF_AVX_EN_SHIFT     28 /* AVX Enabled (CR4+XCR0) */
 #define HF_APX_EN_SHIFT     29 /* APX Enabled (CR4+XCR0) */
+#define HF_FRED_SHIFT       30 /* CR4.FRED */
 
 #define HF_CPL_MASK          (3 << HF_CPL_SHIFT)
 #define HF_INHIBIT_IRQ_MASK  (1 << HF_INHIBIT_IRQ_SHIFT)
@@ -220,6 +221,7 @@ typedef enum X86Seg {
 #define HF_UMIP_MASK         (1 << HF_UMIP_SHIFT)
 #define HF_AVX_EN_MASK       (1 << HF_AVX_EN_SHIFT)
 #define HF_APX_EN_MASK       (1 << HF_APX_EN_SHIFT)
+#define HF_FRED_MASK         (1 << HF_FRED_SHIFT)
 
 /* hflags2 */
 
@@ -590,6 +592,8 @@ typedef enum X86Seg {
 #define MSR_IA32_FRED_SSP2              0x000001d2       /* Stack level 2 shadow stack pointer in ring 0 */
 #define MSR_IA32_FRED_SSP3              0x000001d3       /* Stack level 3 shadow stack pointer in ring 0 */
 #define MSR_IA32_FRED_CONFIG            0x000001d4       /* FRED Entrypoint and interrupt stack level */
+#define MSR_IA32_FRED_CONFIG_RESERVED_MASK \
+    ((1ULL << 2) | (3ULL << 4) | (1ULL << 11))
 
 #define MSR_IA32_BNDCFGS                0x00000d90
 #define MSR_IA32_XSS                    0x00000da0

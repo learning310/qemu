@@ -10740,7 +10740,7 @@ void x86_update_hflags(CPUX86State *env)
     ~( HF_CPL_MASK | HF_PE_MASK | HF_MP_MASK | HF_EM_MASK | \
        HF_TS_MASK | HF_TF_MASK | HF_VM_MASK | HF_IOPL_MASK | \
        HF_OSFXSR_MASK | HF_LMA_MASK | HF_CS32_MASK | \
-       HF_SS32_MASK | HF_CS64_MASK | HF_ADDSEG_MASK)
+       HF_SS32_MASK | HF_CS64_MASK | HF_ADDSEG_MASK | HF_FRED_MASK)
 
     hflags = env->hflags & HFLAG_COPY_MASK;
     hflags |= (env->segs[R_SS].flags >> DESC_DPL_SHIFT) & HF_CPL_MASK;
@@ -10751,6 +10751,10 @@ void x86_update_hflags(CPUX86State *env)
 
     if (env->cr[4] & CR4_OSFXSR_MASK) {
         hflags |= HF_OSFXSR_MASK;
+    }
+
+    if (env->cr[4] & CR4_FRED_MASK) {
+        hflags |= HF_FRED_MASK;
     }
 
     if (env->efer & MSR_EFER_LMA) {
