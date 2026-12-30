@@ -157,6 +157,8 @@ void do_smm_enter(X86CPU *cpu)
     log_cpu_state_mask(CPU_LOG_INT, CPU(cpu), CPU_DUMP_CCOP);
 
     env->msr_smi_count++;
+    env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+    env->hflags2 &= ~HF2_STI_INHIBIT_MASK;
     env->hflags |= HF_SMM_MASK;
     if (env->hflags2 & HF2_NMI_MASK) {
         env->hflags2 |= HF2_SMM_INSIDE_NMI_MASK;
@@ -337,6 +339,13 @@ static void rsm_load_regs_32(CPUX86State *env)
 void HELPER(rsm)(CPUX86State *env)
 {
     X86CPU *cpu = env_archcpu(env);
+
+    /*
+     * Clear SMM's own interrupt shadow before checking/restoring non-SMM
+     * state (QEMU's SMRAM state-save map does not save/restore STI shadow).
+     */
+    env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+    env->hflags2 &= ~HF2_STI_INHIBIT_MASK;
 
     if (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_LM) {
         rsm_load_regs_64(env);

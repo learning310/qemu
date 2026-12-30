@@ -135,6 +135,11 @@ tests += {
     'qemu_args': ['-monitor', 'none', '-cpu', 'max,+svm'] + qemu_def_args,
     'wrapper': [check_fred_test, '--expect', 'test-fred-svm: PASS', '--'],
   },
+  'test-fred-rsm-sti.c': {
+    'cflags': fred_cflags,
+    'qemu_args': ['-machine', 'pc,smm=off', '-no-reboot'] + fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'test-fred-rsm-sti: PASS', '--'],
+  },
 }
 
 tests += {
