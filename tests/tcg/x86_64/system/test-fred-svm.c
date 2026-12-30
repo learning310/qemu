@@ -27,6 +27,7 @@
 #define SVM_INTERCEPT_VMRUN     (1ULL << 32)
 #define SVM_INTERCEPT_VMMCALL   (1ULL << 33)
 #define SVM_EXIT_VMMCALL        0x081ULL
+#define SVM_EXIT_ERR            0xffffffffffffffffULL
 #define SVM_EVTINJ_VALID        (1U << 31)
 #define SVM_EVTINJ_TYPE_EXEPT   (3U << 8)
 #define SVM_EVTINJ_VALID_ERR    (1U << 11)
@@ -219,12 +220,15 @@ asm(
     "    btsq $63, %rax\n"
     "    movq %rax, %cr4\n"
     "    vmmcall\n"
+    "l2_guest_vmmcall:\n"
+    "    vmmcall\n"
 );
 
 extern char fred_svm_entry[];
 extern char l2_guest_code[];
 extern char l2_guest_int80[];
 extern char l2_guest_cr4_reserved[];
+extern char l2_guest_vmmcall[];
 
 int main(void)
 {
@@ -494,6 +498,116 @@ int main(void)
     check(l2_vmcb.control.exit_code == SVM_EXIT_EXCP_GP &&
           l2_vmcb.control.exit_info_1 == 0,
           "Reserved CR4 write in SVM guest raises #GP(0), not SVM_EXIT_ERR");
+
+    /*
+     * VMRUN must reject guest state with CR4.FRED=1 that violates FRED
+     * architectural invariants (non-LMA, CPL=0 with CS.L=0, CPL=3 with IOPL!=0).
+     */
+    {
+        uint64_t saved_efer = l2_vmcb.save.efer;
+        uint64_t saved_rflags = l2_vmcb.save.rflags;
+        struct vmcb_seg saved_cs = l2_vmcb.save.cs;
+        struct vmcb_seg saved_ss = l2_vmcb.save.ss;
+
+        l2_vmcb.control.intercept = SVM_INTERCEPT_VMRUN | SVM_INTERCEPT_VMMCALL;
+        l2_vmcb.control.intercept_exceptions = 0;
+        l2_vmcb.save.rip = (uint64_t)l2_guest_vmmcall;
+        l2_vmcb.save.rsp = (uint64_t)(fred_stack0 + sizeof(fred_stack0));
+
+        /* Case 1: CR4.FRED=1 with CPL=0 and CS.L=0 (compat mode) */
+        l2_vmcb.control.exit_code = 0;
+        l2_vmcb.save.cs.attrib = 0x0c9b; /* D=1, L=0, DPL=0 */
+        asm volatile(
+            "pushq %%rbx\n"
+            "pushq %%rbp\n"
+            "pushq %%r12\n"
+            "pushq %%r13\n"
+            "pushq %%r14\n"
+            "pushq %%r15\n"
+            "movq %0, %%rax\n"
+            "vmload %%rax\n"
+            "vmrun %%rax\n"
+            "vmsave %%rax\n"
+            "popq %%r15\n"
+            "popq %%r14\n"
+            "popq %%r13\n"
+            "popq %%r12\n"
+            "popq %%rbp\n"
+            "popq %%rbx\n"
+            :
+            : "r"((uint64_t)&l2_vmcb)
+            : "rax", "rcx", "rdx", "rsi", "rdi",
+              "r8", "r9", "r10", "r11", "cc", "memory");
+        check(l2_vmcb.control.exit_code == SVM_EXIT_ERR,
+              "VMRUN rejects CR4.FRED=1 with CPL=0 and CS.L=0");
+        l2_vmcb.save.cs = saved_cs;
+
+        /* Case 2: CR4.FRED=1 with CPL=3 and IOPL=3 */
+        l2_vmcb.control.exit_code = 0;
+        l2_vmcb.save.cpl = 3;
+        l2_vmcb.save.cs.selector = SEL_UCODE | 3;
+        l2_vmcb.save.cs.attrib = 0x0afb; /* L=1, DPL=3 */
+        l2_vmcb.save.ss.selector = SEL_UDATA | 3;
+        l2_vmcb.save.ss.attrib = 0x0cf3; /* DPL=3 */
+        l2_vmcb.save.rflags = 0x3002; /* IOPL=3 */
+        asm volatile(
+            "pushq %%rbx\n"
+            "pushq %%rbp\n"
+            "pushq %%r12\n"
+            "pushq %%r13\n"
+            "pushq %%r14\n"
+            "pushq %%r15\n"
+            "movq %0, %%rax\n"
+            "vmload %%rax\n"
+            "vmrun %%rax\n"
+            "vmsave %%rax\n"
+            "popq %%r15\n"
+            "popq %%r14\n"
+            "popq %%r13\n"
+            "popq %%r12\n"
+            "popq %%rbp\n"
+            "popq %%rbx\n"
+            :
+            : "r"((uint64_t)&l2_vmcb)
+            : "rax", "rcx", "rdx", "rsi", "rdi",
+              "r8", "r9", "r10", "r11", "cc", "memory");
+        check(l2_vmcb.control.exit_code == SVM_EXIT_ERR,
+              "VMRUN rejects CR4.FRED=1 with CPL=3 and IOPL!=0");
+        l2_vmcb.save.cpl = 0;
+        l2_vmcb.save.cs = saved_cs;
+        l2_vmcb.save.ss = saved_ss;
+        l2_vmcb.save.rflags = saved_rflags;
+
+        /* Case 3: CR4.FRED=1 with EFER.LMA=0 (and EFER.LME=0) */
+        l2_vmcb.control.exit_code = 0;
+        l2_vmcb.save.efer = EFER_SVME;
+        l2_vmcb.save.cs.attrib = 0x0c9b; /* 32-bit protected mode */
+        asm volatile(
+            "pushq %%rbx\n"
+            "pushq %%rbp\n"
+            "pushq %%r12\n"
+            "pushq %%r13\n"
+            "pushq %%r14\n"
+            "pushq %%r15\n"
+            "movq %0, %%rax\n"
+            "vmload %%rax\n"
+            "vmrun %%rax\n"
+            "vmsave %%rax\n"
+            "popq %%r15\n"
+            "popq %%r14\n"
+            "popq %%r13\n"
+            "popq %%r12\n"
+            "popq %%rbp\n"
+            "popq %%rbx\n"
+            :
+            : "r"((uint64_t)&l2_vmcb)
+            : "rax", "rcx", "rdx", "rsi", "rdi",
+              "r8", "r9", "r10", "r11", "cc", "memory");
+        check(l2_vmcb.control.exit_code == SVM_EXIT_ERR,
+              "VMRUN rejects CR4.FRED=1 with EFER.LMA=0");
+        l2_vmcb.save.efer = saved_efer;
+        l2_vmcb.save.cs = saved_cs;
+    }
 
     if (test_failures) {
         ml_printf("test-fred-svm: FAILED (%d)\n", test_failures);
