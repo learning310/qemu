@@ -130,6 +130,11 @@ tests += {
                 '--expect-reset', 'Triple fault',
                 '--'],
   },
+  'test-fred-svm.c': {
+    'cflags': fred_cflags,
+    'qemu_args': ['-monitor', 'none', '-cpu', 'max,+svm'] + qemu_def_args,
+    'wrapper': [check_fred_test, '--expect', 'test-fred-svm: PASS', '--'],
+  },
 }
 
 tests += {

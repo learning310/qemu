@@ -929,6 +929,14 @@ void do_vmexit(CPUX86State *env)
     env->hflags2 &= ~HF2_GIF_MASK;
     env->hflags2 &= ~HF2_VGIF_MASK;
 
+    /*
+     * Clear any in-progress L2 FRED delivery state so an intercepted nested
+     * exception during L2 FRED delivery does not leak into L1.
+     */
+    env->in_fred_delivery = false;
+    env->fred_event_type = 0;
+    env->fred_insn_len = 0;
+    env->fred_event_data = 0;
 
     /* FIXME: Checks the reloaded host state for consistency. */
 
