@@ -35,6 +35,8 @@
 #include "hw/ide/ide-bus.h"
 #include "hw/timer/hpet.h"
 #include "hw/core/loader.h"
+#include "hw/core/remote-port-memory-master.h"
+#include "hw/core/remote-port-gpio.h"
 #include "hw/rtc/mc146818rtc.h"
 #include "hw/intc/i8259.h"
 #include "hw/timer/i8254.h"
@@ -1366,6 +1368,10 @@ static void pc_machine_device_plug_cb(HotplugHandler *hotplug_dev,
         virtio_md_pci_plug(VIRTIO_MD_PCI(dev), MACHINE(hotplug_dev), errp);
     } else if (object_dynamic_cast(OBJECT(dev), TYPE_HV_BALLOON)) {
         pc_hv_balloon_plug(hotplug_dev, dev, errp);
+    } else if (object_dynamic_cast(OBJECT(dev), TYPE_REMOTE_PORT_MEMORY_MASTER)) {
+        x86_remote_port_mm_plug(dev, errp);
+    } else if (object_dynamic_cast(OBJECT(dev), TYPE_REMOTE_PORT_GPIO)) {
+        x86_remote_port_gpio_plug(X86_MACHINE(hotplug_dev), dev, errp);
     }
 }
 
@@ -1409,7 +1415,9 @@ static HotplugHandler *pc_get_hotplug_handler(MachineState *machine,
         object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_MD_PCI) ||
         object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_IOMMU_PCI) ||
         object_dynamic_cast(OBJECT(dev), TYPE_HV_BALLOON) ||
-        object_dynamic_cast(OBJECT(dev), TYPE_X86_IOMMU_DEVICE)) {
+        object_dynamic_cast(OBJECT(dev), TYPE_X86_IOMMU_DEVICE) ||
+        object_dynamic_cast(OBJECT(dev), TYPE_REMOTE_PORT_MEMORY_MASTER) ||
+        object_dynamic_cast(OBJECT(dev), TYPE_REMOTE_PORT_GPIO)) {
         return HOTPLUG_HANDLER(machine);
     }
 
