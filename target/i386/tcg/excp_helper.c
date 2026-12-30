@@ -154,6 +154,24 @@ G_NORETURN void raise_swexc(CPUX86State *env, int intno, int next_eip_addend)
                      FRED_EVENT_TYPE_SWEXC, next_eip_addend, 0, 0);
 }
 
+#ifdef TARGET_X86_64
+G_NORETURN void raise_fred_other(CPUX86State *env, int vector, int insn_len)
+{
+    CPUState *cs = env_cpu(env);
+
+    do_end_instruction(env);
+
+    cs->exception_index = vector;
+    env->error_code = 0;
+    env->exception_is_int = 1;
+    env->exception_next_eip = env->eip + insn_len;
+    env->fred_event_type = FRED_EVENT_TYPE_OTHER;
+    env->fred_insn_len = insn_len;
+    env->fred_event_data = 0;
+    cpu_loop_exit(cs);
+}
+#endif
+
 G_NORETURN void raise_db_exception(CPUX86State *env, uint64_t event_data,
                                    uintptr_t retaddr)
 {
