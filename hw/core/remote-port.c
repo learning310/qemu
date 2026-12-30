@@ -59,10 +59,25 @@ void rp_rsp_mutex_unlock(RemotePort *s)
 int64_t rp_normalized_vmclk(RemotePort *s)
 {
     int64_t clk;
+    int64_t min_clk;
 
     clk = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     clk -= s->peer.clk_base;
-    return clk;
+    min_clk = qatomic_read(&s->min_clk);
+    return MAX(clk, min_clk);
+}
+
+void rp_advance_min_clk(RemotePort *s, int64_t ts)
+{
+    int64_t cur = qatomic_read(&s->min_clk);
+
+    while (ts > cur) {
+        int64_t old = qatomic_cmpxchg(&s->min_clk, cur, ts);
+        if (old == cur) {
+            break;
+        }
+        cur = old;
+    }
 }
 
 static void rp_restart_sync_timer_bare(RemotePort *s)
@@ -1317,6 +1332,7 @@ static void rp_start_session(RemotePort *s)
     }
 
     s->peer.clk_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    qatomic_set(&s->min_clk, 0);
 
     rp_say_hello(s);
     if (!qatomic_read(&s->peer_disconnected)) {
@@ -1346,6 +1362,7 @@ static void rp_reset_session_for_reconnect(RemotePort *s)
     event_notifier_test_and_clear(&s->event_notifier);
 
     s->peer.clk_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    qatomic_set(&s->min_clk, 0);
     s->sync.in_flight = false;
     s->sync.aborted = false;
     s->sync.quantum = s->peer.local_cfg.quantum;
@@ -1418,6 +1435,7 @@ static void rp_realize(DeviceState *dev, Error **errp)
     Chardev *chr = NULL;
 
     s->peer.clk_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    qatomic_set(&s->min_clk, 0);
 
     qemu_mutex_init(&s->write_mutex);
     qemu_mutex_init(&s->rsp_mutex);
@@ -1537,6 +1555,7 @@ static void rp_unrealize(DeviceState *dev)
     qatomic_set(&s->peer_disconnected, false);
     qatomic_set(&s->doing_sync, false);
     qatomic_store_release(&s->pending_tx.len, 0);
+    qatomic_set(&s->min_clk, 0);
     s->sync.in_flight = false;
     s->sync.aborted = false;
     memset(&s->peer.caps, 0, sizeof(s->peer.caps));

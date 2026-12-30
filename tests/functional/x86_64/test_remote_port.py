@@ -32,6 +32,7 @@ CAP_BUSACCESS_EXT_BYTE_EN = 2
 CAP_WIRE_POSTED_UPDATES = 3
 
 RP_BUS_ATTR_EXT_BASE = 1 << 2
+RP_BUS_ATTR_PHYS_ADDR = 1 << 3
 RP_BUS_ATTR_IO_ACCESS = 1 << 4
 RP_RESP_OK = 0x0
 RP_RESP_BUS_GENERIC_ERROR = 0x1
@@ -39,6 +40,7 @@ RP_RESP_ADDR_ERROR = 0x2
 
 RP_PCI_DEV_CONFIG = 0
 RP_PCI_DEV_IRQ = 1
+RP_PCI_DEV_MSG = 2
 RP_PCI_DEV_DMA = 3
 RP_PCI_DEV_BAR_BASE = 10
 
@@ -925,6 +927,284 @@ class RemotePortTest(QemuSystemTest):
             qtest, peer,
         )
 
+    def test_pci_bars_io_mmio_and_dma(self):
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        bars_ready = threading.Event()
+        dma_done = threading.Event()
+        seen = {}
+
+        def qtest(qt):
+            # Device at 00:04.0: BAR0 = I/O (0x100), BAR1 = MMIO (0x1000)
+            qt.pci_cfg_writel(0, 4, 0, 0x10, 0x0000c001)
+            qt.pci_cfg_writel(0, 4, 0, 0x14, 0xe0000000)
+            # Enable IO | MEMORY | BUS MASTER
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0007)
+
+            # Prefill RAM for byte-enable DMA check
+            qt.writel(0x120010, 0xbbbbbbbb)
+            qt.writel(0x120014, 0xbbbbbbbb)
+
+            # I/O BAR write & read (channel 10, RP_BUS_ATTR_IO_ACCESS)
+            qt.outl(0xc004, 0x12345678)
+            self.assertEqual(qt.inl(0xc004), 0x87654321)
+
+            # MMIO BAR write & 1-byte / 4-byte read (channel 11, no IO attr)
+            qt.writel(0xe0000008, 0xabcdef01)
+            self.assertEqual(qt.readl(0xe0000008), 0x10fedcba)
+            self.assertEqual(qt.readb(0xe000000c), 0x5a)
+
+            bars_ready.set()
+            self.assertTrue(dma_done.wait(timeout=4))
+
+            # Verify posted DMA write and byte-enable DMA write in RAM
+            self.assertEqual(qt.readl(0x120000), 0x55667788)
+            self.assertEqual(qt.readl(0x120010), 0xbb2211bb)
+            self.assertEqual(qt.readl(0x120014), 0xbbbb6655)
+            self.assertEqual(qt.readl(0x120020), 0xdeadbeef)
+
+        def peer(conn):
+            # 1. Expect I/O BAR write on dev=10 with RP_BUS_ATTR_IO_ACCESS
+            pkt = _recv_pkt(conn)
+            self.assertIsNotNone(pkt)
+            self.assertEqual((pkt[0], pkt[4]),
+                             (RP_CMD_WRITE, RP_PCI_DEV_BAR_BASE + 0))
+            ts, attrs, addr, alen, _, _, data, _ = _unpack_busaccess_ext(pkt[5])
+            self.assertTrue(attrs & RP_BUS_ATTR_IO_ACCESS)
+            self.assertEqual((addr, alen), (0x4, 4))
+            self.assertEqual(struct.unpack("<I", data)[0], 0x12345678)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, pkt[2], RP_PKT_FLAGS_RESPONSE, pkt[4],
+                addr, alen, ts=ts,
+            ))
+
+            # 2. Expect I/O BAR read on dev=10 with RP_BUS_ATTR_IO_ACCESS
+            pkt = _recv_pkt(conn)
+            self.assertIsNotNone(pkt)
+            self.assertEqual((pkt[0], pkt[4]),
+                             (RP_CMD_READ, RP_PCI_DEV_BAR_BASE + 0))
+            ts, attrs, addr, alen, _, _, _, _ = _unpack_busaccess_ext(pkt[5])
+            self.assertTrue(attrs & RP_BUS_ATTR_IO_ACCESS)
+            self.assertEqual((addr, alen), (0x4, 4))
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, pkt[2], RP_PKT_FLAGS_RESPONSE, pkt[4],
+                addr, alen, data=struct.pack("<I", 0x87654321), ts=ts,
+            ))
+
+            # 3. Expect MMIO BAR write on dev=11 without RP_BUS_ATTR_IO_ACCESS
+            pkt = _recv_pkt(conn)
+            self.assertIsNotNone(pkt)
+            self.assertEqual((pkt[0], pkt[4]),
+                             (RP_CMD_WRITE, RP_PCI_DEV_BAR_BASE + 1))
+            ts, attrs, addr, alen, _, _, data, _ = _unpack_busaccess_ext(pkt[5])
+            self.assertFalse(attrs & RP_BUS_ATTR_IO_ACCESS)
+            self.assertEqual((addr, alen), (0x8, 4))
+            self.assertEqual(struct.unpack("<I", data)[0], 0xabcdef01)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, pkt[2], RP_PKT_FLAGS_RESPONSE, pkt[4],
+                addr, alen, ts=ts,
+            ))
+
+            # 4. Expect MMIO BAR 4-byte read on dev=11
+            pkt = _recv_pkt(conn)
+            self.assertIsNotNone(pkt)
+            self.assertEqual((pkt[0], pkt[4]),
+                             (RP_CMD_READ, RP_PCI_DEV_BAR_BASE + 1))
+            ts, attrs, addr, alen, _, _, _, _ = _unpack_busaccess_ext(pkt[5])
+            self.assertFalse(attrs & RP_BUS_ATTR_IO_ACCESS)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, pkt[2], RP_PKT_FLAGS_RESPONSE, pkt[4],
+                addr, alen, data=struct.pack("<I", 0x10fedcba), ts=ts,
+            ))
+
+            # 5. Expect MMIO BAR 1-byte read on dev=11
+            pkt = _recv_pkt(conn)
+            self.assertIsNotNone(pkt)
+            self.assertEqual((pkt[0], pkt[4]),
+                             (RP_CMD_READ, RP_PCI_DEV_BAR_BASE + 1))
+            ts, attrs, addr, alen, _, _, _, _ = _unpack_busaccess_ext(pkt[5])
+            self.assertEqual((addr, alen), (0xc, 1))
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, pkt[2], RP_PKT_FLAGS_RESPONSE, pkt[4],
+                addr, alen, data=bytes([0x5a]), ts=ts,
+            ))
+
+            self.assertTrue(bars_ready.wait(timeout=4))
+
+            # 6. PCI posted DMA write (no reply) followed by sync
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 401, RP_PKT_FLAGS_POSTED, RP_PCI_DEV_DMA,
+                addr=0x120000, length=4, data=struct.pack("<I", 0x55667788),
+            ))
+            conn.sendall(_pack_sync(402, 0, 0, 1234))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_SYNC, 402))
+
+            # 7. PCI zero-length DMA write (stream_width=0)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 403, 0, RP_PCI_DEV_DMA,
+                addr=0x120000, length=0, stream_width=0,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_WRITE, 403))
+
+            # 8. PCI byte-enable coalesced DMA write
+            payload = bytes([0x00, 0x11, 0x22, 0x33, 0x55, 0x66, 0x77, 0x88])
+            byte_en = bytes([0x00, 0xff, 0xff, 0x00, 0xff, 0xff, 0x00, 0x00])
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 404, 0, RP_PCI_DEV_DMA,
+                addr=0x120010, length=8, stream_width=8,
+                data=payload, byte_en=byte_en,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_WRITE, 404))
+
+            # 8b. PCI DMA read back from 0x120010
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 409, 0, RP_PCI_DEV_DMA,
+                addr=0x120010, length=8,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_READ, 409))
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(alen, 8)
+            self.assertEqual(
+                rdata,
+                bytes([0xbb, 0x11, 0x22, 0xbb, 0x55, 0x66, 0xbb, 0xbb]),
+            )
+
+            # 8c. Streaming PCI DMA write (len=8, stream_width=4)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 410, 0, RP_PCI_DEV_DMA,
+                addr=0x120020, length=8, stream_width=4,
+                data=struct.pack("<II", 0x11223344, 0xdeadbeef),
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_WRITE, 410))
+            _, attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+
+            # 8d. DMA on wrong PCI channel -> RP_RESP_ADDR_ERROR
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 411, 0, RP_PCI_DEV_IRQ,
+                addr=0x120000, length=4,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_READ, 411))
+            _, attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_ADDR_ERROR)
+
+            # 9. Malformed PCI DMA (len>0, sw=0 and non-zero width)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 407, 0, RP_PCI_DEV_DMA, addr=0x120000,
+                length=4, stream_width=0, data=b"\x01\x02\x03\x04",
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_WRITE, 407))
+            _, attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_BUS_GENERIC_ERROR)
+
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 408, 0, RP_PCI_DEV_DMA, addr=0x120000,
+                length=4, width=2, data=b"\x01\x02\x03\x04",
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_WRITE, 408))
+            _, attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_BUS_GENERIC_ERROR)
+
+            # 10. Non-posted PCI INTx IRQ assert & deassert -> stack reply
+            conn.sendall(_pack_interrupt(405, 0, RP_PCI_DEV_IRQ, line=0, val=1))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, 405))
+            self.assertTrue(rsp[3] & RP_PKT_FLAGS_RESPONSE)
+
+            conn.sendall(_pack_interrupt(406, 0, RP_PCI_DEV_IRQ, line=0, val=0))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, 406))
+            self.assertTrue(rsp[3] & RP_PKT_FLAGS_RESPONSE)
+
+            seen["ok"] = True
+            dma_done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4,"
+                           "nr-io-bars=1,nr-mm-bars=1,"
+                           "bar-size0=0x100,bar-size1=0x1000",
+            ],
+            qtest, peer,
+        )
+        self.assertTrue(seen.get("ok"))
+
+    def test_pci_hybrid_pcie_vs_conventional(self):
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        # 1. Native PCIe endpoint on q35 behind pcie-root-port
+        qtest_done = threading.Event()
+
+        def qtest_pcie(qt):
+            # Program pcie-root-port (00:02.0) secondary/subordinate bus = 1
+            qt.pci_cfg_writel(0, 2, 0, 0x18, 0x00010100)
+            # Enable Q35 PCIEXBAR (ECAM) at 0xb0000000 (256MB)
+            qt.pci_cfg_writel(0, 0, 0, 0x60, 0xb0000001)
+
+            # Endpoint is at 01:00.0
+            vid_did = qt.pci_cfg_readl(1, 0, 0, 0x00)
+            self.assertEqual(vid_did & 0xffff, 0x1af4)
+            exp_cap = qt.pci_find_cap(1, 0, 0, PCI_CAP_ID_EXP)
+            self.assertIsNotNone(exp_cap, "Expected PCIe Express capability")
+            # Extended config space at 0x100 must be valid (0x0, not 0xffffffff)
+            ecam_100 = qt.readl(0xb0000000 + (1 << 20) + 0x100)
+            self.assertNotEqual(ecam_100, 0xffffffff)
+            qtest_done.set()
+
+        def peer_wait(conn):
+            self.assertTrue(qtest_done.wait(timeout=4))
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "pcie-root-port,id=rp_root,bus=pcie.0,addr=0x2,"
+                           "chassis=1,slot=1",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                           "bus=rp_root,addr=0x0,vendor-id=0x1af4,"
+                           "device-id=0x1234",
+            ],
+            qtest_pcie, peer_wait, machine="q35",
+        )
+
+        # 2. Conventional PCI mode on pc (i440fx): no PCIe Express cap
+        qtest_done.clear()
+
+        def qtest_pci(qt):
+            vid_did = qt.pci_cfg_readl(0, 4, 0, 0x00)
+            self.assertEqual(vid_did, 0x12341af4)
+            exp_cap = qt.pci_find_cap(0, 4, 0, PCI_CAP_ID_EXP)
+            self.assertIsNone(exp_cap,
+                              "Conventional PCI must not expose PCIe cap")
+            qtest_done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                           "addr=0x4,vendor-id=0x1af4,device-id=0x1234",
+            ],
+            qtest_pci, peer_wait, machine="pc",
+        )
+
     def test_hello_caps_framing(self):
         self.require_device("remote-port")
 
@@ -1065,6 +1345,32 @@ class RemotePortTest(QemuSystemTest):
             self.assertEqual((attrs >> 8) & 0xf, RP_RESP_ADDR_ERROR)
 
         self._run_with_peer(["-S"], peer)
+
+    def test_irq_pin_out_of_range_rejected(self):
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        sock_path = self._sock_path("rp-pin5.sock")
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+        try:
+            proc = subprocess.run([
+                self.qemu_bin, "-M", "q35", "-accel", "tcg",
+                "-display", "none", "-nodefaults", "-S",
+                "-chardev", f"socket,id=rpc,path={sock_path}",
+                "-device", "remote-port,id=rp0,chrdev-id=rpc",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,irq-pin=5",
+            ], capture_output=True, text=True, timeout=5, check=False)
+        finally:
+            srv.close()
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("irq-pin (5) must be between 0 and 4", proc.stderr)
 
     def test_duplicate_hello_ignored(self):
         self.require_device("remote-port")
@@ -1393,6 +1699,80 @@ class RemotePortTest(QemuSystemTest):
             qtest, peer,
         )
 
+    def test_pci_dma_read_zeroing_and_bar_size_bounds(self):
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-io-bars=1,nr-mm-bars=0,bar-size0=2"],
+            "must be between 0x4 and 0x10000",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-io-bars=1,nr-mm-bars=0,bar-size0=0x20000"],
+            "must be between 0x4 and 0x10000",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-mm-bars=1,bar-size0=8"],
+            "out of range for 32-bit BAR",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-mm-bars=1,bar-size0=0x100000000"],
+            "out of range for 32-bit BAR",
+        )
+
+        ready = threading.Event()
+        done = threading.Event()
+
+        def qtest(qt):
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)  # Bus Master
+            qt.writel(0x150000, 0x88776655)
+            ready.set()
+            self.assertTrue(done.wait(timeout=4))
+
+        def peer(conn):
+            self.assertTrue(ready.wait(timeout=4))
+            # 1. Full PCI DMA read populates s->rsp
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 1201, 0, RP_PCI_DEV_DMA, addr=0x150000, length=4,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, _, _, _, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual(rdata, bytes([0x55, 0x66, 0x77, 0x88]))
+
+            # 2. Byte-enable PCI DMA read: masked bytes must be 0x00
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 1202, 0, RP_PCI_DEV_DMA, addr=0x150000, length=4,
+                stream_width=4, byte_en=bytes([0x00, 0xff, 0x00, 0xff]),
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, _, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(rdata, bytes([0x00, 0x66, 0x00, 0x88]))
+
+            # 3. Failed PCI DMA read (width=4): data must be zeroed
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 1203, 0, RP_PCI_DEV_DMA, addr=0x150000, length=4,
+                width=4,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, _, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_BUS_GENERIC_ERROR)
+            self.assertEqual(rdata, b"\x00\x00\x00\x00")
+            done.set()
+
+        self._run_with_qtest_and_peer(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4"],
+            qtest, peer,
+        )
+
+
     def test_read_error_response_includes_zero_payload(self):
         """Read error responses must carry zero-filled data matching len."""
         self.require_device("remote-port")
@@ -1526,6 +1906,57 @@ class RemotePortTest(QemuSystemTest):
                            "map-size=0x1000",
             ],
             qtest, peer,
+        )
+
+    def test_legacy_caps_ext_base_dma_read(self):
+        """EXT_BASE DMA reads from a legacy-caps peer must not corrupt data."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-slave")
+        self.require_device("remote-port-pci-device")
+
+        ready = threading.Event()
+        done = threading.Event()
+
+        def qtest(qt):
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)  # Bus Master
+            qt.writel(0x160000, 0xdeadbeef)
+            qt.writel(0x160004, 0xcafebabe)
+            ready.set()
+            self.assertTrue(done.wait(timeout=4))
+
+        def peer(conn):
+            self.assertTrue(ready.wait(timeout=4))
+            # 1. Memory-slave DMA read with RP_BUS_ATTR_EXT_BASE
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 1401, 0, 0, addr=0x160000, length=4,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, rlen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(rlen, 4)
+            self.assertEqual(rdata, struct.pack("<I", 0xdeadbeef))
+
+            # 2. PCI DMA read with RP_BUS_ATTR_EXT_BASE
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 1402, 0, 10 + RP_PCI_DEV_DMA,
+                addr=0x160004, length=4,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, rlen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(rlen, 4)
+            self.assertEqual(rdata, struct.pack("<I", 0xcafebabe))
+            done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-memory-slave,rp-adaptor0=rp0,rp-chan0=0",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                           "rp-chan0=10,addr=0x4",
+            ],
+            qtest, peer, caps_list=(),
         )
 
     def test_sync_ignores_unsolicited_and_mismatched_id_responses(self):
@@ -1794,6 +2225,77 @@ class RemotePortTest(QemuSystemTest):
             "exceeds QDEV_MAX_MMIO",
         )
 
+    def test_link_properties_immutable_after_realize(self):
+        """rp-adaptor0 and remote-port-dev* links must reject post-realize changes."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-master")
+        self.require_device("remote-port-memory-slave")
+        self.require_device("remote-port-gpio")
+        self.require_device("remote-port-pci-device")
+
+        sock_path = self._sock_path(f"rp-link-{time.monotonic_ns()}.sock")
+        qmp_path = self._sock_path(f"qmp-link-{time.monotonic_ns()}.sock")
+        for p in (sock_path, qmp_path):
+            if os.path.exists(p):
+                os.unlink(p)
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "tcg",
+            "-display", "none", "-nodefaults", "-S",
+            "-qmp", f"unix:{qmp_path},server=on,wait=off",
+            "-chardev", f"socket,id=rpc,path={sock_path}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc",
+            "-device", "remote-port-memory-master,id=mm0,rp-adaptor0=rp0,rp-chan0=0",
+            "-device", "remote-port-memory-slave,id=ms0,rp-adaptor0=rp0,rp-chan0=1",
+            "-device", "remote-port-gpio,id=gpio0,rp-adaptor0=rp0,rp-chan0=2",
+            "-device", "remote-port-pci-device,id=pci0,rp-adaptor0=rp0,rp-chan0=10",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        qmp = None
+        try:
+            for _ in range(50):
+                if os.path.exists(qmp_path):
+                    break
+                time.sleep(0.05)
+            qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qmp.settimeout(4)
+            qmp.connect(qmp_path)
+            qmp.recv(4096)
+            qmp.sendall(b'{"execute":"qmp_capabilities"}\n')
+            qmp.recv(4096)
+
+            for path, prop in (
+                ("/machine/peripheral/rp0", "remote-port-dev0"),
+                ("/machine/peripheral/mm0", "rp-adaptor0"),
+                ("/machine/peripheral/ms0", "rp-adaptor0"),
+                ("/machine/peripheral/gpio0", "rp-adaptor0"),
+                ("/machine/peripheral/pci0", "rp-adaptor0"),
+            ):
+                cmd = (
+                    f'{{"execute":"qom-set","arguments":'
+                    f'{{"path":"{path}","property":"{prop}","value":""}}}}\n'
+                ).encode()
+                qmp.sendall(cmd)
+                resp = qmp.recv(4096).decode()
+                self.assertIn('"error"', resp,
+                              f"Expected error setting {path}.{prop}: {resp}")
+        finally:
+            if qmp is not None:
+                qmp.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            srv.close()
+            for p in (sock_path, qmp_path):
+                if os.path.exists(p):
+                    os.unlink(p)
+
     def test_gpio_nonposted_mismatched_cmd_and_cache(self):
         """Non-posted GPIO must reject mismatched response cmd and skip IDs on cache hits."""
         self.require_device("remote-port")
@@ -1908,6 +2410,65 @@ class RemotePortTest(QemuSystemTest):
 
         self.assertEqual(errors, [])
         self.assertIn("Unexpected response cmd=", stderr_out)
+
+    def test_pci_bar_count_overflow_rejected(self):
+        """nr-io-bars + nr-mm-bars uint32 wraparound must fail realize cleanly."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-io-bars=4294967295,nr-mm-bars=2,bar-size0=0x100"],
+            "Too many BARs",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-io-bars=2,nr-mm-bars=4294967295,bar-size0=0x100"],
+            "Too many BARs",
+        )
+
+    def test_dma_read_max_pkt_len_boundary(self):
+        """DMA reads near RP_MAX_PKT_LEN must account for header overhead."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-slave")
+        self.require_device("remote-port-pci-device")
+
+        rp_max_pkt_len = 64 * 1024 * 1024
+        # Without subtracting sizeof(rp_pkt_busaccess_ext_base) (80 bytes),
+        # this length would pass the check and emit hdr.len > RP_MAX_PKT_LEN.
+        oversized_len = rp_max_pkt_len - 20
+
+        def peer(conn):
+            hello = _recv_pkt(conn)
+            self.assertIsNotNone(hello)
+            self.assertEqual(hello[0], RP_CMD_HELLO)
+            _send_hello(conn)
+
+            # 1. remote-port-memory-slave (dev=0)
+            # 2. remote-port-pci-device DMA channel (dev=10 + RP_PCI_DEV_DMA)
+            for pid, dev in ((901, 0), (902, 10 + RP_PCI_DEV_DMA)):
+                conn.sendall(_pack_busaccess_ext(
+                    RP_CMD_READ, pid, 0, dev,
+                    addr=0x1000, length=oversized_len,
+                ))
+                rsp = _recv_pkt(conn)
+                self.assertIsNotNone(rsp)
+                self.assertEqual(rsp[0], RP_CMD_READ)
+                self.assertEqual(rsp[2], pid)
+                self.assertTrue(rsp[3] & RP_PKT_FLAGS_RESPONSE)
+                self.assertLessEqual(rsp[1], rp_max_pkt_len)
+                self.assertEqual(rsp[1], 60)
+                attrs = struct.unpack(">Q", rsp[5][8:16])[0]
+                self.assertEqual((attrs >> 8) & 0xf, RP_RESP_BUS_GENERIC_ERROR)
+
+        self._run_with_peer(
+            [
+                "-S",
+                "-device", "remote-port-memory-slave,rp-adaptor0=rp0,rp-chan0=0",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,rp-chan0=10",
+            ],
+            peer,
+        )
 
     def test_wait_hello_after_unrealize_no_crash(self):
         """MMIO access after unrealizing remote-port before HELLO must not abort."""
@@ -3117,6 +3678,227 @@ class RemotePortTest(QemuSystemTest):
                 if os.path.exists(p):
                     os.unlink(p)
 
+    def test_dma_memtxattrs_vtd_requester_id_and_phys_addr(self):
+        """DMA MemTxAttrs must clear unspecified, default PCI BDF, and map PHYS_ADDR."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+        self.require_device("remote-port-memory-slave")
+        self.require_device("intel-iommu")
+
+        ir_ready = threading.Event()
+        phase1_done = threading.Event()
+        irte_updated = threading.Event()
+        peer_done = threading.Event()
+
+        ir_table_gpa = 0x100000
+        dmar_base = 0xfed90000
+        dmar_gcmd = dmar_base + 0x18
+        dmar_irta = dmar_base + 0xb8
+        vtd_gcmd_sirtp = 1 << 24
+        vtd_gcmd_ire = 1 << 25
+        # IRTE 0: present=1, vector=0x40; hi: VTD_SVT_ALL=1 (bit 18), sid_q=0
+        irte_lo = 0x00400001
+        irte_hi_bad_sid = (1 << 18) | 0x0099
+        irte_hi_pci_bdf = (1 << 18) | 0x0020  # 00:04.0
+
+        def qtest(qt):
+            # Enable Bus Master on 00:04.0 (BDF 0x0020)
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)
+
+            # Program VT-d Interrupt Remapping Table with mismatched SID 0x0099
+            qt.writel(ir_table_gpa, irte_lo)
+            qt.writel(ir_table_gpa + 4, 0)
+            qt.writel(ir_table_gpa + 8, irte_hi_bad_sid)
+            qt.writel(ir_table_gpa + 12, 0)
+
+            qt.writel(dmar_irta, ir_table_gpa)
+            qt.writel(dmar_irta + 4, 0)
+            qt.writel(dmar_gcmd, vtd_gcmd_sirtp)
+            qt.writel(dmar_gcmd, vtd_gcmd_sirtp | vtd_gcmd_ire)
+
+            ir_ready.set()
+            self.assertTrue(phase1_done.wait(timeout=4))
+
+            # Update IRTE 0 to match 00:04.0 (BDF 0x0020)
+            qt.writel(ir_table_gpa + 8, irte_hi_pci_bdf)
+            qt.writel(dmar_gcmd, vtd_gcmd_sirtp | vtd_gcmd_ire)
+            irte_updated.set()
+
+            self.assertTrue(peer_done.wait(timeout=4))
+
+        def dma_write_resp(conn, pkt_id, dev, addr, master_id=0,
+                           attrs=RP_BUS_ATTR_EXT_BASE):
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, pkt_id, 0, dev, addr, 4,
+                attrs=attrs, data=b"\x00\x00\x00\x00", master_id=master_id,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_WRITE, pkt_id))
+            _, rsp_attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(rsp[5])
+            return (rsp_attrs >> 8) & 0xf
+
+        def peer(conn):
+            self.assertTrue(ir_ready.wait(timeout=4))
+
+            # 1. PCI DMA write with master_id=0 must use BDF 0x0020 (not 0x0099)
+            resp = dma_write_resp(conn, 3001, RP_PCI_DEV_DMA, 0xfee00018,
+                                  master_id=0)
+            self.assertEqual(resp, RP_RESP_BUS_GENERIC_ERROR,
+                             "PCI DMA with mismatched IRTE SID must fail")
+            phase1_done.set()
+
+            self.assertTrue(irte_updated.wait(timeout=4))
+
+            # 2. PCI DMA write with master_id=0 now matches IRTE SID 0x0020
+            resp = dma_write_resp(conn, 3002, RP_PCI_DEV_DMA, 0xfee00018,
+                                  master_id=0)
+            self.assertEqual(resp, RP_RESP_OK,
+                             "PCI DMA with matching PCI BDF must succeed")
+
+            # 3. By default (use-rp-requester-id=off), non-zero master_id
+            # (e.g. AXI ARID/AWID from libsystemctlm-soc) must NOT override BDF
+            resp = dma_write_resp(conn, 3003, RP_PCI_DEV_DMA, 0xfee00018,
+                                  master_id=0x0055)
+            self.assertEqual(resp, RP_RESP_OK,
+                             "PCI DMA with non-zero AXI master_id must keep PCI BDF by default")
+
+            # 4. RP_BUS_ATTR_PHYS_ADDR maps to PCI_AT_TRANSLATED, rejected by IR
+            resp = dma_write_resp(
+                conn, 3004, RP_PCI_DEV_DMA, 0xfee00018, master_id=0,
+                attrs=RP_BUS_ATTR_EXT_BASE | RP_BUS_ATTR_PHYS_ADDR,
+            )
+            self.assertEqual(resp, RP_RESP_BUS_GENERIC_ERROR,
+                             "PCI DMA with PHYS_ADDR must be rejected by VT-d IR")
+
+            # 5. memory-slave targeting vtd-ir[0] (mapped at its mr->addr 0xfee00000)
+            resp = dma_write_resp(conn, 3005, 50, 0xfee00018, master_id=0x0099)
+            self.assertEqual(resp, RP_RESP_BUS_GENERIC_ERROR,
+                             "memory-slave DMA with wrong master_id must fail")
+
+            resp = dma_write_resp(conn, 3006, 50, 0xfee00018, master_id=0x0020)
+            self.assertEqual(resp, RP_RESP_OK,
+                             "memory-slave DMA with matching master_id must succeed")
+
+            resp = dma_write_resp(
+                conn, 3007, 50, 0xfee00018, master_id=0x0020,
+                attrs=RP_BUS_ATTR_EXT_BASE | RP_BUS_ATTR_PHYS_ADDR,
+            )
+            self.assertEqual(resp, RP_RESP_BUS_GENERIC_ERROR,
+                             "memory-slave DMA with PHYS_ADDR must be rejected by VT-d IR")
+            peer_done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "intel-iommu,id=iommu0,intremap=on",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4",
+                "-device", "remote-port-memory-slave,rp-adaptor0=rp0,"
+                           "rp-chan0=50,mr=/machine/peripheral/iommu0/vtd-ir[0]",
+            ],
+            qtest, peer,
+        )
+
+    def test_pci_reset_propagates_to_peer(self):
+        """system_reset and PCIe secondary bus reset must pulse RP_PCI_DEV_MSG line 0."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        rp_sock = self._sock_path(f"rp-rst-{time.monotonic_ns()}.sock")
+        qt_sock = self._sock_path(f"qt-rst-{time.monotonic_ns()}.sock")
+        qmp_sock = self._sock_path(f"qmp-rst-{time.monotonic_ns()}.sock")
+        for p in (rp_sock, qt_sock, qmp_sock):
+            if os.path.exists(p):
+                os.unlink(p)
+
+        def qmp_call(qmp, payload):
+            qmp.sendall(payload)
+            return qmp.recv(4096).decode("utf-8", errors="replace")
+
+        def recv_reset_pulse(conn):
+            vals = []
+            for _ in range(2):
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt, "Expected reset wire packet on RP_PCI_DEV_MSG")
+                cmd, _, _, flags, dev, body = pkt
+                self.assertEqual((cmd, dev), (RP_CMD_INTERRUPT, RP_PCI_DEV_MSG))
+                self.assertTrue(flags & RP_PKT_FLAGS_POSTED)
+                _, _, line, val = struct.unpack(">QQIB", body[:21])
+                self.assertEqual(line, 0)
+                vals.append(val)
+            return vals
+
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+        qt_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        qt_srv.bind(qt_sock)
+        qt_srv.listen(1)
+
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "qtest",
+            "-qtest", f"unix:{qt_sock}",
+            "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+            "-display", "none", "-nodefaults",
+            "-chardev", f"socket,id=rpc,path={rp_sock}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc",
+            "-device", "pcie-root-port,id=rp_port,addr=0x2",
+            "-device", "remote-port-pci-device,bus=rp_port,addr=0x0,"
+                       "rp-adaptor0=rp0",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        conn = qt_conn = qmp = qt = None
+        try:
+            rp_srv.settimeout(5)
+            qt_srv.settimeout(5)
+            conn, _ = rp_srv.accept()
+            conn.settimeout(2)
+            hello = _recv_pkt(conn)
+            self.assertIsNotNone(hello)
+            self.assertEqual(hello[0], RP_CMD_HELLO)
+            _send_hello(conn)
+
+            qt_conn, _ = qt_srv.accept()
+            qt_conn.settimeout(4)
+            qt = _QTestClient(qt_conn)
+
+            for _ in range(100):
+                if os.path.exists(qmp_sock):
+                    break
+                time.sleep(0.05)
+            qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qmp.settimeout(4)
+            qmp.connect(qmp_sock)
+            qmp.recv(4096)
+            qmp_call(qmp, b'{"execute":"qmp_capabilities"}\n')
+
+            # 1. QMP system_reset must pulse reset wire high then low
+            qmp_call(qmp, b'{"execute":"system_reset"}\n')
+            self.assertEqual(recv_reset_pulse(conn), [1, 0])
+
+            # 2. PCIe Secondary Bus Reset (Bridge Control 0x3e bit 6)
+            bctl = qt.pci_cfg_readw(0, 2, 0, 0x3e)
+            qt.pci_cfg_writew(0, 2, 0, 0x3e, bctl | 0x0040)
+            qt.pci_cfg_writew(0, 2, 0, 0x3e, bctl & ~0x0040)
+            self.assertEqual(recv_reset_pulse(conn), [1, 0])
+
+            qmp_call(qmp, b'{"execute":"quit"}\n')
+            proc.wait(timeout=4)
+            self.assertEqual(proc.returncode, 0)
+        finally:
+            if qt is not None:
+                qt._f.close()
+            for s in (qmp, qt_conn, conn):
+                if s is not None:
+                    s.close()
+            rp_srv.close()
+            qt_srv.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for p in (rp_sock, qt_sock, qmp_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
+
     def test_icount_peer_sync_waits_for_vmclk_and_returns_real_clk(self):
         """Under -icount, future peer RP_CMD_SYNC waits for vmclk and returns real clk."""
         self.require_device("remote-port")
@@ -4187,6 +4969,209 @@ class RemotePortTest(QemuSystemTest):
                 if os.path.exists(path):
                     os.unlink(path)
 
+    def test_pci_reset_wire_nonzero_hold_duration(self):
+        """PCI reset wire deassert timestamp must advance past assert by reset-hold-ns."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        ready = threading.Event()
+        done = threading.Event()
+        pulses = []
+
+        def qtest(qt):
+            self.assertTrue(ready.wait(timeout=4))
+            # Trigger PCIe Secondary Bus Reset on root port 00:02.0
+            bctl = qt.pci_cfg_readw(0, 2, 0, 0x3e)
+            qt.pci_cfg_writew(0, 2, 0, 0x3e, bctl | 0x0040)
+            qt.pci_cfg_writew(0, 2, 0, 0x3e, bctl & ~0x0040)
+            self.assertTrue(done.wait(timeout=4))
+
+        def peer(conn):
+            conn.settimeout(4)
+            # Round-trip a sync packet so QEMU has definitely processed HELLO
+            # before qtest triggers Secondary Bus Reset.
+            conn.sendall(_pack_sync(100, 0, 0, 0))
+            sync_rsp = _recv_pkt(conn)
+            self.assertIsNotNone(sync_rsp)
+            self.assertEqual(sync_rsp[0], RP_CMD_SYNC)
+            ready.set()
+            for _ in range(2):
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                cmd, _, _, flags, dev, body = pkt
+                self.assertEqual((cmd, dev), (RP_CMD_INTERRUPT, RP_PCI_DEV_MSG))
+                self.assertTrue(flags & RP_PKT_FLAGS_POSTED)
+                ts, _, line, val = struct.unpack(">QQIB", body[:21])
+                self.assertEqual(line, 0)
+                pulses.append((val, ts))
+            done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "pcie-root-port,id=rp_port,addr=0x2",
+                "-device", "remote-port-pci-device,bus=rp_port,addr=0x0,"
+                           "rp-adaptor0=rp0",
+            ],
+            qtest, peer,
+        )
+        self.assertEqual([v for v, _ in pulses], [1, 0])
+        self.assertGreaterEqual(
+            pulses[1][1] - pulses[0][1], 100,
+            f"Reset pulse had 0ns / too-short hold duration: {pulses}",
+        )
+
+
+    def test_pci_bar_unaligned_access_split(self):
+        """Unaligned PCI BAR accesses must be split into naturally aligned RP transactions."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        done = threading.Event()
+        mem = bytearray(64)
+        observed = []
+
+        def qtest(qt):
+            qt.pci_cfg_writel(0, 4, 0, 0x10, 0xe0000000)
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0002)
+            qt.writel(0xe0000002, 0xdeadbeef)
+            self.assertEqual(qt.readl(0xe0000002), 0xdeadbeef)
+            done.set()
+
+        def peer(conn):
+            while not done.is_set():
+                conn.settimeout(0.1)
+                try:
+                    pkt = _recv_pkt(conn)
+                except socket.timeout:
+                    continue
+                if pkt is None:
+                    break
+                cmd, _, pkt_id, _, dev, body = pkt
+                if dev != RP_PCI_DEV_BAR_BASE:
+                    continue
+                ts, _, addr, alen, _, _, data, _ = _unpack_busaccess_ext(body)
+                observed.append((cmd, addr, alen))
+                if cmd == RP_CMD_WRITE:
+                    mem[addr:addr + alen] = data[:alen]
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_WRITE, pkt_id, RP_PKT_FLAGS_RESPONSE, dev,
+                        addr, alen, ts=ts,
+                    ))
+                elif cmd == RP_CMD_READ:
+                    rdata = bytes(mem[addr:addr + alen])
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_READ, pkt_id, RP_PKT_FLAGS_RESPONSE, dev,
+                        addr, alen, data=rdata, ts=ts,
+                    ))
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4,"
+                           "nr-mm-bars=1,bar-size0=0x1000",
+            ],
+            qtest, peer,
+        )
+        self.assertTrue(observed)
+        for cmd, addr, alen in observed:
+            self.assertEqual(
+                addr % alen, 0,
+                f"Unaligned BAR transaction forwarded to peer: cmd={cmd} addr=0x{addr:x} len={alen}",
+            )
+
+
+    def test_migration_blocked_for_remote_port(self):
+        """Live CoSim remote-port devices must block VM migration via VMState."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+        rp_sock = self._sock_path(f"rp-mig-{time.monotonic_ns()}.sock")
+        qmp_sock = self._sock_path(f"qmp-mig-{time.monotonic_ns()}.sock")
+        mig_file = self._sock_path(f"mig-out-{time.monotonic_ns()}.bin")
+        for p in (rp_sock, qmp_sock, mig_file):
+            if os.path.exists(p):
+                os.unlink(p)
+
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "qtest",
+            "-qmp", f"unix:{qmp_sock},server,nowait",
+            "-display", "none", "-nodefaults",
+            "-chardev", f"socket,id=rpc,path={rp_sock}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc,sync=off",
+            "-device", "remote-port-pci-device,id=rppci0,rp-adaptor0=rp0,rp-chan0=0",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        rp_conn = qmp_conn = None
+        try:
+            rp_srv.settimeout(5)
+            rp_conn, _ = rp_srv.accept()
+            rp_conn.settimeout(4)
+            hello = _recv_pkt(rp_conn)
+            self.assertIsNotNone(hello)
+            self.assertEqual(hello[0], RP_CMD_HELLO)
+            _send_hello(rp_conn)
+
+            # Connect to QMP socket
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if os.path.exists(qmp_sock):
+                    try:
+                        qmp_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        qmp_conn.settimeout(4)
+                        qmp_conn.connect(qmp_sock)
+                        break
+                    except OSError:
+                        qmp_conn.close()
+                        qmp_conn = None
+                time.sleep(0.05)
+            self.assertIsNotNone(qmp_conn, "Failed to connect to QMP")
+
+            qmp_f = qmp_conn.makefile("rw", encoding="utf-8", newline="\n")
+            _ = json.loads(qmp_f.readline())  # greeting
+            qmp_f.write(json.dumps({"execute": "qmp_capabilities"}) + "\n")
+            qmp_f.flush()
+            cap_resp = json.loads(qmp_f.readline())
+            self.assertIn("return", cap_resp)
+
+            qmp_f.write(json.dumps({
+                "execute": "migrate",
+                "arguments": {"uri": f"file:{mig_file}"},
+            }) + "\n")
+            qmp_f.flush()
+            mig_resp = None
+            for _ in range(10):
+                msg = json.loads(qmp_f.readline())
+                if "return" in msg or "error" in msg:
+                    mig_resp = msg
+                    break
+            self.assertIsNotNone(mig_resp)
+            self.assertIn(
+                "error", mig_resp,
+                f"Expected migrate to be blocked as unmigratable, got: {mig_resp}",
+            )
+            desc = mig_resp["error"].get("desc", "").lower()
+            self.assertIn(
+                "non-migratable", desc,
+                f"Unexpected migrate error message: {mig_resp}",
+            )
+        finally:
+            if qmp_conn is not None:
+                qmp_conn.close()
+            if rp_conn is not None:
+                rp_conn.close()
+            rp_srv.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            for p in (rp_sock, qmp_sock, mig_file):
+                if os.path.exists(p):
+                    os.unlink(p)
+
     def test_wait_hello_unconnected_no_deadlock(self):
         rp_sock = self._sock_path(f"rp-unconn-{time.monotonic_ns()}.sock")
         qt_sock = self._sock_path(f"qt-unconn-{time.monotonic_ns()}.sock")
@@ -4442,6 +5427,129 @@ class RemotePortTest(QemuSystemTest):
                 if os.path.exists(path):
                     os.unlink(path)
 
+    def test_sync_timer_preserves_min_clk_after_pci_reset(self):
+        """sync_timer_hit() must not reset s->min_clk and cause backward timestamps."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        rp_sock = self._sock_path(f"rp-minclk-{time.monotonic_ns()}.sock")
+        qt_sock = self._sock_path(f"qt-minclk-{time.monotonic_ns()}.sock")
+        for path in (rp_sock, qt_sock):
+            if os.path.exists(path):
+                os.unlink(path)
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(rp_sock)
+        srv.listen(1)
+
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "qtest",
+            "-display", "none", "-nodefaults",
+            "-qtest", f"unix:{qt_sock},server=on,wait=off",
+            "-chardev", f"socket,id=rpc,path={rp_sock}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc,"
+                       "sync=on,sync-quantum=1000000",
+            "-device", "pcie-root-port,id=rp_port,slot=0,addr=0x2",
+            "-device", "remote-port-pci-device,bus=rp_port,rp-adaptor0=rp0,"
+                       "reset-hold-ns=50000000",
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        conn = None
+        qt_conn = None
+        timestamps = []
+        errors = []
+        done = threading.Event()
+        two_syncs = threading.Event()
+
+        def peer():
+            sync_count = 0
+            try:
+                while not done.is_set():
+                    conn.settimeout(0.2)
+                    try:
+                        pkt = _recv_pkt(conn)
+                    except socket.timeout:
+                        continue
+                    if pkt is None:
+                        break
+                    cmd, _, pid, _, dev, body = pkt
+                    if cmd == RP_CMD_INTERRUPT:
+                        ts, _, _, val = struct.unpack(">QQIB", body)
+                        timestamps.append(("IRQ", val, ts))
+                    elif cmd == RP_CMD_SYNC:
+                        (ts,) = struct.unpack(">Q", body)
+                        timestamps.append(("SYNC", pid, ts))
+                        conn.sendall(_pack_sync(pid, RP_PKT_FLAGS_RESPONSE,
+                                                dev, ts))
+                        sync_count += 1
+                        if sync_count >= 2:
+                            two_syncs.set()
+            except Exception as exc:
+                errors.append(exc)
+
+        t_peer = None
+        try:
+            srv.settimeout(5)
+            conn, _ = srv.accept()
+            conn.settimeout(4)
+            hello = _recv_pkt(conn)
+            self.assertIsNotNone(hello)
+            self.assertEqual(hello[0], RP_CMD_HELLO)
+            _send_hello(conn)
+
+            t_peer = threading.Thread(target=peer)
+            t_peer.start()
+
+            deadline = time.time() + 5
+            while time.time() < deadline and not os.path.exists(qt_sock):
+                time.sleep(0.02)
+            qt_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qt_conn.settimeout(4)
+            qt_conn.connect(qt_sock)
+            qt = _QTestClient(qt_conn)
+
+            # Secondary Bus Reset advances s->min_clk by reset-hold-ns (50ms).
+            bctl = qt.pci_cfg_readw(0, 2, 0, 0x3e)
+            qt.pci_cfg_writew(0, 2, 0, 0x3e, bctl | 0x0040)
+            qt.pci_cfg_writew(0, 2, 0, 0x3e, bctl & ~0x0040)
+
+            # Fire sync_timer_hit() twice while virtual clock (1ms, 2ms) is
+            # still well below min_clk (50ms).
+            qt.cmd("clock_step 1000000")
+            qt.cmd("clock_step 1000000")
+            self.assertTrue(two_syncs.wait(timeout=4),
+                            f"Expected >=2 sync packets, got {timestamps}")
+        finally:
+            done.set()
+            if qt_conn is not None:
+                qt_conn.close()
+            if t_peer is not None:
+                t_peer.join(timeout=4)
+            if conn is not None:
+                conn.close()
+            srv.close()
+            proc.terminate()
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate(timeout=5)
+            for path in (rp_sock, qt_sock):
+                if os.path.exists(path):
+                    os.unlink(path)
+
+        self.assertEqual(errors, [])
+        deasserts = [ts for kind, val, ts in timestamps
+                     if kind == "IRQ" and val == 0]
+        sync_ts = [ts for kind, _, ts in timestamps if kind == "SYNC"]
+        self.assertEqual(len(deasserts), 1)
+        self.assertGreaterEqual(len(sync_ts), 2)
+        for ts in sync_ts:
+            self.assertGreaterEqual(
+                ts, deasserts[0],
+                f"Timestamp regressed below min_clk after sync_timer_hit: {timestamps}",
+            )
+
     def test_malformed_hello_does_not_hang_wait_hello(self):
         """A malformed RP_CMD_hello must disconnect instead of hanging rp_wait_hello()."""
         self.require_device("remote-port")
@@ -4511,6 +5619,56 @@ class RemotePortTest(QemuSystemTest):
             for p in (rp_sock, qt_sock):
                 if os.path.exists(p):
                     os.unlink(p)
+
+    def test_pci_bar_read_error_returns_all_ones(self):
+        """Failed PCI BAR reads (ret != MEMTX_OK) must return all-ones (~0)."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        done = threading.Event()
+        bar0_addr = 0xe0000000
+
+        def qtest(qt):
+            # Program BAR0 and enable Memory Space in PCI Command register
+            qt.pci_cfg_writel(0, 4, 0, 0x10, bar0_addr)
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0002)
+
+            val32 = qt.readl(bar0_addr + 0x10)
+            self.assertEqual(val32, 0xffffffff,
+                             f"Expected 0xffffffff on BAR read error, got {val32:#x}")
+            val16 = qt.readw(bar0_addr + 0x14)
+            self.assertEqual(val16, 0xffff,
+                             f"Expected 0xffff on 16-bit BAR read error, got {val16:#x}")
+            val8 = qt.readb(bar0_addr + 0x16)
+            self.assertEqual(val8, 0xff,
+                             f"Expected 0xff on 8-bit BAR read error, got {val8:#x}")
+            done.set()
+
+        def peer(conn):
+            for expected_off, expected_len in ((0x10, 4), (0x14, 2), (0x16, 1)):
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                self.assertEqual((pkt[0], pkt[4]),
+                                 (RP_CMD_READ, RP_PCI_DEV_BAR_BASE))
+                ts, _, addr, alen, _, _, _, _ = _unpack_busaccess_ext(pkt[5])
+                self.assertEqual((addr, alen), (expected_off, expected_len))
+                conn.sendall(_pack_busaccess_ext(
+                    RP_CMD_READ, pkt[2], RP_PKT_FLAGS_RESPONSE, pkt[4],
+                    addr, alen,
+                    attrs=RP_BUS_ATTR_EXT_BASE | (RP_RESP_ADDR_ERROR << 8),
+                    data=b"\x00" * alen, ts=ts,
+                ))
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device",
+                "remote-port-pci-device,id=rppci,addr=0x4,rp-adaptor0=rp0,"
+                "rp-chan0=0,nr-mm-bars=1,bar-size0=0x1000,"
+                "use-rp-requester-id=on",
+            ],
+            qtest, peer,
+        )
+        self.assertTrue(done.is_set())
 
     def test_gpio_reset_deasserts_output_lines(self):
         """rp_gpio_reset() must deassert previously raised gpio_out lines."""
@@ -4841,6 +5999,132 @@ class RemotePortTest(QemuSystemTest):
             for p in (rp_sock, qmp_sock):
                 if os.path.exists(p):
                     os.unlink(p)
+
+    def test_pci_dma_requester_id_zero_low16_fallback(self):
+        """DMA with master_id whose low 16 bits are 0 must fall back to pci_requester_id()."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+        self.require_device("remote-port-memory-master")
+
+        bm_ready = threading.Event()
+        done = threading.Event()
+
+        def qtest(qt):
+            # Enable Bus Master on remote-port-pci-device at 00:04.0 (BDF = 0x0020)
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)
+            bm_ready.set()
+            self.assertTrue(done.wait(timeout=4))
+
+        def peer(conn):
+            self.assertTrue(bm_ready.wait(timeout=4))
+            # Issue DMA write to remote-port-memory-master at 0xf0000000 with
+            # 64-bit master_id = 0x10000 (non-zero, but low 16 bits are 0).
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 7001, 0, RP_PCI_DEV_DMA,
+                0xf0000000, 4, data=struct.pack("<I", 0x12345678),
+                master_id=0x10000,
+            ))
+
+            # Expect forwarded MMIO write on channel 20 carrying requester_id.
+            pkt = _recv_pkt(conn)
+            self.assertIsNotNone(pkt)
+            self.assertEqual((pkt[0], pkt[4]), (RP_CMD_WRITE, 40))
+            ts, _, addr, alen, _, _, _, _ = _unpack_busaccess_ext(pkt[5])
+            mid0, mid1, mid2 = struct.unpack(">HHI", pkt[5][36:44])
+            mid = mid0 | (mid1 << 16) | (mid2 << 32)
+            self.assertEqual(
+                mid, 0x20,
+                f"Expected fallback pci_requester_id 0x20, got {mid:#x}",
+            )
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, pkt[2], RP_PKT_FLAGS_RESPONSE, pkt[4],
+                addr, alen, ts=ts,
+            ))
+
+            # Receive DMA completion response.
+            dma_rsp = _recv_pkt(conn)
+            self.assertIsNotNone(dma_rsp)
+            self.assertEqual((dma_rsp[0], dma_rsp[2]), (RP_CMD_WRITE, 7001))
+            done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device",
+                "remote-port-pci-device,id=rppci,addr=0x4,rp-adaptor0=rp0,"
+                "rp-chan0=0,nr-mm-bars=1,bar-size0=0x1000",
+                "-device",
+                "remote-port-memory-master,id=mm,rp-adaptor0=rp0,rp-chan0=40,"
+                "map-num=1,map-offset=0xf0000000,map-size=0x1000,relative=true",
+            ],
+            qtest, peer,
+        )
+        self.assertTrue(done.is_set())
+
+    def test_pci_dma_use_rp_requester_id_opt_in(self):
+        """With use-rp-requester-id=on, non-zero master_id overrides PCI BDF."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+        self.require_device("intel-iommu")
+
+        ir_ready = threading.Event()
+        peer_done = threading.Event()
+
+        ir_table_gpa = 0x100000
+        dmar_base = 0xfed90000
+        dmar_gcmd = dmar_base + 0x18
+        dmar_irta = dmar_base + 0xb8
+        vtd_gcmd_sirtp = 1 << 24
+        vtd_gcmd_ire = 1 << 25
+        irte_lo = 0x00400001
+        irte_hi_pci_bdf = (1 << 18) | 0x0020  # 00:04.0
+
+        def qtest(qt):
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)
+            qt.writel(ir_table_gpa, irte_lo)
+            qt.writel(ir_table_gpa + 4, 0)
+            qt.writel(ir_table_gpa + 8, irte_hi_pci_bdf)
+            qt.writel(ir_table_gpa + 12, 0)
+            qt.writel(dmar_irta, ir_table_gpa)
+            qt.writel(dmar_irta + 4, 0)
+            qt.writel(dmar_gcmd, vtd_gcmd_sirtp)
+            qt.writel(dmar_gcmd, vtd_gcmd_sirtp | vtd_gcmd_ire)
+            ir_ready.set()
+            self.assertTrue(peer_done.wait(timeout=4))
+
+        def dma_write_resp(conn, pkt_id, master_id):
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, pkt_id, 0, RP_PCI_DEV_DMA, 0xfee00018, 4,
+                attrs=RP_BUS_ATTR_EXT_BASE, data=b"\x00\x00\x00\x00",
+                master_id=master_id,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, rsp_attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(rsp[5])
+            return (rsp_attrs >> 8) & 0xf
+
+        def peer(conn):
+            self.assertTrue(ir_ready.wait(timeout=4))
+            # Non-zero master_id 0x0055 overrides BDF 0x0020 -> rejected by VT-d IR
+            self.assertEqual(
+                dma_write_resp(conn, 7101, 0x0055), RP_RESP_BUS_GENERIC_ERROR,
+                "use-rp-requester-id=on must override BDF with non-zero master_id",
+            )
+            # Explicit matching master_id 0x0020 succeeds
+            self.assertEqual(
+                dma_write_resp(conn, 7102, 0x0020), RP_RESP_OK,
+                "use-rp-requester-id=on with matching master_id must succeed",
+            )
+            peer_done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "intel-iommu,id=iommu0,intremap=on",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4,"
+                           "use-rp-requester-id=on",
+            ],
+            qtest, peer,
+        )
+        self.assertTrue(peer_done.is_set())
 
     def test_malformed_hello_exit_off_disconnects_and_allows_reconnect(self):
         """Protocol disconnect with exit-on-disconnect=false must close the bad peer and accept a new one."""
@@ -5214,6 +6498,397 @@ class RemotePortTest(QemuSystemTest):
                 if os.path.exists(p):
                     os.unlink(p)
 
+    def test_peer_disconnect_deasserts_irqs_before_reconnect(self):
+        """With exit-on-disconnect=false, peer disconnect must deassert stuck IRQs immediately."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-gpio")
+        self.require_device("remote-port-pci-device")
+
+        rp_sock = self._sock_path(f"rp-disc-irq-{time.monotonic_ns()}.sock")
+        qt_sock = self._sock_path(f"qt-disc-irq-{time.monotonic_ns()}.sock")
+        for p in (rp_sock, qt_sock):
+            if os.path.exists(p):
+                os.unlink(p)
+
+        proc = subprocess.Popen(
+            [
+                self.qemu_bin, "-M", "q35", "-accel", "qtest",
+                "-display", "none", "-nodefaults",
+                "-qtest", f"unix:{qt_sock},server=on,wait=off",
+                "-chardev", f"socket,id=rpc,path={rp_sock},server=on,wait=off",
+                "-device", "remote-port,id=rp0,chrdev-id=rpc,exit-on-disconnect=false",
+                "-device",
+                "remote-port-gpio,id=gpio0,rp-adaptor0=rp0,rp-chan0=0,num-gpios=2",
+                "-device",
+                "remote-port-pci-device,id=rppci,rp-adaptor0=rp0,rp-chan0=10,addr=0x4",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        c1 = qt_conn = None
+        try:
+            deadline = time.time() + 5
+            while time.time() < deadline and not (
+                os.path.exists(rp_sock) and os.path.exists(qt_sock)
+            ):
+                time.sleep(0.02)
+
+            qt_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qt_conn.settimeout(2)
+            qt_conn.connect(qt_sock)
+            qt = _QTestClient(qt_conn)
+            qt.cmd("irq_intercept_out /machine/peripheral/gpio0")
+
+            c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c1.settimeout(2)
+            c1.connect(rp_sock)
+            hello1 = _recv_pkt(c1)
+            self.assertIsNotNone(hello1)
+            self.assertEqual(hello1[0], RP_CMD_HELLO)
+            _send_hello(c1)
+
+            ibody = struct.pack(">QQIB", 0, 0, 0, 1)
+            c1.sendall(
+                struct.pack(">5I", RP_CMD_INTERRUPT, len(ibody), 100,
+                            RP_PKT_FLAGS_POSTED, 0) + ibody
+            )
+            c1.sendall(
+                struct.pack(">5I", RP_CMD_INTERRUPT, len(ibody), 101,
+                            RP_PKT_FLAGS_POSTED, 11) + ibody
+            )
+
+            self.assertEqual(qt._f.readline().decode().strip(), "IRQ raise 0")
+            self.assertTrue(qt.pci_cfg_readw(0, 4, 0, 0x06) & 0x0008)
+
+            # Disconnect without reconnecting; both GPIO out and PCI INTx must drop.
+            c1.close()
+            c1 = None
+            self.assertEqual(qt._f.readline().decode().strip(), "IRQ lower 0")
+            self.assertFalse(qt.pci_cfg_readw(0, 4, 0, 0x06) & 0x0008)
+        finally:
+            for s in (c1, qt_conn):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            proc.terminate()
+            try:
+                proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            for p in (rp_sock, qt_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_peer_disconnect_discards_queued_stale_irqs(self):
+        """Queued IRQ packets from a disconnecting peer must not re-assert after disconnect."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        rp_sock = self._sock_path(f"rp-disc-stale-{time.monotonic_ns()}.sock")
+        qt_sock = self._sock_path(f"qt-disc-stale-{time.monotonic_ns()}.sock")
+        for p in (rp_sock, qt_sock):
+            if os.path.exists(p):
+                os.unlink(p)
+
+        proc = subprocess.Popen(
+            [
+                self.qemu_bin, "-M", "q35", "-accel", "qtest",
+                "-display", "none", "-nodefaults",
+                "-qtest", f"unix:{qt_sock},server=on,wait=off",
+                "-chardev", f"socket,id=rpc,path={rp_sock},server=on,wait=off",
+                "-device", "remote-port,id=rp0,chrdev-id=rpc,exit-on-disconnect=false",
+                "-device",
+                "remote-port-pci-device,id=rppci,rp-adaptor0=rp0,rp-chan0=10,addr=0x4",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        qt_conn = None
+        try:
+            deadline = time.time() + 5
+            while time.time() < deadline and not (
+                os.path.exists(rp_sock) and os.path.exists(qt_sock)
+            ):
+                time.sleep(0.02)
+
+            qt_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qt_conn.settimeout(2)
+            qt_conn.connect(qt_sock)
+            qt = _QTestClient(qt_conn)
+
+            caps = struct.pack(">3I", CAP_BUSACCESS_EXT_BASE,
+                               CAP_BUSACCESS_EXT_BYTE_EN,
+                               CAP_WIRE_POSTED_UPDATES)
+            hello_body = struct.pack(">HHIHH", 4, 3, 20 + len(caps), 3, 0) + caps
+            hello_pkt = struct.pack(">5I", RP_CMD_HELLO, len(hello_body), 1, 0, 0) + hello_body
+            ibody = struct.pack(">QQIB", 0, 0, 0, 1)
+
+            for attempt in range(25):
+                c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                c.settimeout(2)
+                c.connect(rp_sock)
+                hello = _recv_pkt(c)
+                self.assertIsNotNone(hello)
+                self.assertEqual(hello[0], RP_CMD_HELLO)
+                irq_pkt = (
+                    struct.pack(">5I", RP_CMD_INTERRUPT, len(ibody),
+                                100 + attempt, RP_PKT_FLAGS_POSTED, 11) + ibody
+                )
+                # Send HELLO + posted INTx assert and close immediately so
+                # disconnect_bh races with the queued rx_queue packet.
+                c.sendall(hello_pkt + irq_pkt)
+                c.close()
+                time.sleep(0.03)
+                status = qt.pci_cfg_readw(0, 4, 0, 0x06)
+                self.assertFalse(
+                    status & 0x0008,
+                    f"PCI INTx stuck asserted after disconnect on attempt {attempt} "
+                    f"(PCI_STATUS=0x{status:04x})",
+                )
+        finally:
+            if qt_conn is not None:
+                try:
+                    qt_conn.close()
+                except OSError:
+                    pass
+            proc.terminate()
+            try:
+                proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            for p in (rp_sock, qt_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_peer_reconnect_reanchors_clock_and_min_clk(self):
+        """Reconnecting a new peer must re-anchor clk_base and clear stale min_clk."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        rp_sock = self._sock_path(f"rp-reconn-clk-{time.monotonic_ns()}.sock")
+        qt_sock = self._sock_path(f"qt-reconn-clk-{time.monotonic_ns()}.sock")
+        for p in (rp_sock, qt_sock):
+            if os.path.exists(p):
+                os.unlink(p)
+
+        proc = subprocess.Popen(
+            [
+                self.qemu_bin, "-M", "q35", "-accel", "qtest",
+                "-display", "none", "-nodefaults",
+                "-qtest", f"unix:{qt_sock},server=on,wait=off",
+                "-chardev", f"socket,id=rpc,path={rp_sock},server=on,wait=off",
+                "-device", "remote-port,id=rp0,chrdev-id=rpc,exit-on-disconnect=false",
+                "-device", "pcie-root-port,id=rp_port,slot=1,addr=0x2",
+                "-device",
+                "remote-port-pci-device,id=rppci,bus=rp_port,"
+                "rp-adaptor0=rp0,rp-chan0=10,reset-hold-ns=50000000",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        c1 = c2 = qt_conn = None
+        try:
+            deadline = time.time() + 5
+            while time.time() < deadline and not (
+                os.path.exists(rp_sock) and os.path.exists(qt_sock)
+            ):
+                time.sleep(0.02)
+
+            qt_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qt_conn.settimeout(2)
+            qt_conn.connect(qt_sock)
+            qt = _QTestClient(qt_conn)
+
+            # Session 1: advance QEMU_CLOCK_VIRTUAL by 20ms and also advance min_clk
+            # by 50ms via a Secondary Bus Reset on the root port.
+            c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c1.settimeout(2)
+            c1.connect(rp_sock)
+            hello1 = _recv_pkt(c1)
+            self.assertIsNotNone(hello1)
+            self.assertEqual(hello1[0], RP_CMD_HELLO)
+            _send_hello(c1)
+            # Round-trip a SYNC so peer HELLO is guaranteed processed before SBR.
+            sync_body = struct.pack(">Q", 0)
+            c1.sendall(
+                struct.pack(">5I", RP_CMD_SYNC, len(sync_body), 2, 0, 0) + sync_body
+            )
+            rsp1 = _recv_pkt(c1)
+            self.assertIsNotNone(rsp1)
+            self.assertEqual(rsp1[0], RP_CMD_SYNC)
+
+            qt.cmd("clock_step 20000000")
+            # Trigger Secondary Bus Reset to also advance s->min_clk by reset-hold-ns (50ms).
+            bctl = qt.pci_cfg_readw(0, 2, 0, 0x3e)
+            qt.pci_cfg_writew(0, 2, 0, 0x3e, bctl | 0x0040)
+            qt.pci_cfg_writew(0, 2, 0, 0x3e, bctl & ~0x0040)
+            c1.close()
+            c1 = None
+            time.sleep(0.05)
+
+            # Session 2: new peer connects starting at its own t=0.
+            c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c2.settimeout(2)
+            c2.connect(rp_sock)
+            hello2 = _recv_pkt(c2)
+            self.assertIsNotNone(hello2)
+            self.assertEqual(hello2[0], RP_CMD_HELLO)
+            _send_hello(c2)
+
+            sync_body = struct.pack(">Q", 0)
+            c2.sendall(
+                struct.pack(">5I", RP_CMD_SYNC, len(sync_body), 2, 0, 0) + sync_body
+            )
+            rsp = _recv_pkt(c2)
+            self.assertIsNotNone(rsp)
+            self.assertEqual(rsp[0], RP_CMD_SYNC)
+            self.assertTrue(rsp[3] & RP_PKT_FLAGS_RESPONSE)
+            (rsp_ts,) = struct.unpack(">Q", rsp[5][:8])
+            self.assertLess(
+                rsp_ts, 1_000_000,
+                f"Reconnected peer received stale timestamp {rsp_ts} ns "
+                f"(expected near 0 ns after session re-anchor)",
+            )
+        finally:
+            for s in (c1, c2, qt_conn):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            proc.terminate()
+            try:
+                proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            for p in (rp_sock, qt_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_rp_process_reentrant_disconnect_no_abort(self):
+        """Disconnect BH running during nested aio_poll inside rp_process must not abort."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+        self.require_device("remote-port-memory-master")
+        self.require_device("virtio-scsi-pci")
+
+        rp_sock = self._sock_path(f"rp-reent-disc-{time.monotonic_ns()}.sock")
+        qt_sock = self._sock_path(f"qt-reent-disc-{time.monotonic_ns()}.sock")
+
+        qt_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        qt_srv.bind(qt_sock)
+        qt_srv.listen(1)
+        qt_srv.settimeout(5)
+
+        proc = subprocess.Popen(
+            [
+                self.qemu_bin,
+                "-display", "none", "-nodefaults", "-M", "pc", "-accel", "qtest",
+                "-qtest", f"unix:{qt_sock}",
+                "-chardev", f"socket,id=rpchr,path={rp_sock},server=on,wait=off",
+                "-device", "remote-port,id=rp0,chrdev-id=rpchr,exit-on-disconnect=false",
+                "-device", "remote-port-pci-device,id=rppci,addr=0x4,rp-adaptor0=rp0,"
+                           "rp-chan0=0,nr-mm-bars=1,bar-size0=0x1000",
+                "-device", "remote-port-memory-master,id=mm,rp-adaptor0=rp0,rp-chan0=40,"
+                           "map-num=1,map-offset=0xe0003000,map-size=0x1000,relative=true",
+                "-device", "virtio-scsi-pci,id=vscsi,addr=0x5",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        qts = None
+        conn1 = None
+        conn2 = None
+        try:
+            qts, _ = qt_srv.accept()
+            qt = _QTestClient(qts)
+
+            deadline = time.monotonic() + 5
+            while not os.path.exists(rp_sock) and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+            # Enable Bus Master on remote-port-pci-device (00:04.0)
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)
+            # Map virtio-scsi-pci (00:05.0) BAR4 at 0xe0004000 and enable MEM
+            qt.pci_cfg_writel(0, 5, 0, 0x20, 0xe0004000)
+            qt.pci_cfg_writel(0, 5, 0, 0x24, 0)
+            qt.pci_cfg_writew(0, 5, 0, 0x04, 0x0002)
+
+            conn1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn1.settimeout(5)
+            conn1.connect(rp_sock)
+            _send_hello(conn1)
+            pkt = _recv_pkt(conn1)
+            self.assertIsNotNone(pkt)
+            self.assertEqual(pkt[0], RP_CMD_HELLO)
+
+            # Single 25-byte DMA write spanning 0xe0003ffc..0xe0004014:
+            # 1) 0xe0003ffc..0xe0003fff hits remote-port-memory-master (waits in rp_dev_wait_slot)
+            # 2) Closing conn1 wakes rp_dev_wait_slot and schedules rp_disconnect_bh
+            # 3) 0xe0004000..0xe0004014 writes STATUS=0 to virtio-scsi-pci, invoking
+            #    virtio_scsi_reset -> aio_wait_bh_oneshot -> aio_poll -> rp_disconnect_bh
+            #    while still inside rp_process().
+            conn1.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 9001, 0, RP_PCI_DEV_DMA,
+                0xe0003ffc, 25, data=bytes(25),
+            ))
+            mm_pkt = _recv_pkt(conn1)
+            self.assertIsNotNone(mm_pkt)
+            self.assertEqual((mm_pkt[0], mm_pkt[4]), (RP_CMD_WRITE, 40))
+
+            conn1.close()
+            conn1 = None
+
+            # Verify QEMU stayed alive and accepts a reconnecting peer
+            conn2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn2.settimeout(5)
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    conn2.connect(rp_sock)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline or proc.poll() is not None:
+                        raise
+                    time.sleep(0.02)
+
+            self.assertIsNone(proc.poll(), "QEMU aborted during reentrant disconnect in rp_process")
+            _send_hello(conn2)
+            pkt2 = _recv_pkt(conn2)
+            self.assertIsNotNone(pkt2)
+            self.assertEqual(pkt2[0], RP_CMD_HELLO)
+
+            # Issue a simple DMA read on the new session to confirm rx_queue is healthy
+            conn2.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 9002, 0, RP_PCI_DEV_DMA, 0x1000, 4,
+            ))
+            rsp2 = _recv_pkt(conn2)
+            self.assertIsNotNone(rsp2)
+            self.assertEqual((rsp2[0], rsp2[2]), (RP_CMD_READ, 9002))
+        finally:
+            for s in (conn1, conn2, qts, qt_srv):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+            for p in (rp_sock, qt_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
     def test_gpio_irq_base_rejects_lt_minus_one(self):
         """remote-port-gpio irq-base values less than -1 must fail realize."""
         self.require_device("remote-port")
@@ -5311,6 +6986,18 @@ class RemotePortTest(QemuSystemTest):
         proc.communicate(timeout=3)
         self.assertEqual(errors, [])
         self.assertTrue(done.is_set())
+
+
+    def test_pci_intx_requires_irq_channel(self):
+        """Enabling legacy INTx (irq-pin > 0) must fail realize when RP_PCI_DEV_IRQ >= nr-devs."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-devs=1,nr-mm-bars=0,irq-pin=1"],
+            "requires channel offset 1 >= nr-devs (1)",
+        )
 
 
 if __name__ == "__main__":

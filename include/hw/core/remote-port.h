@@ -107,6 +107,7 @@ struct RemotePort {
 
     char *chrdev_id;
     struct rp_peer_state peer;
+    int64_t min_clk;
 
     struct {
         ptimer_state *ptimer;
@@ -175,6 +176,7 @@ void rp_restart_sync_timer(RemotePort *s);
 bool rp_wait_hello(RemotePort *s);
 
 int64_t rp_normalized_vmclk(RemotePort *s);
+void rp_advance_min_clk(RemotePort *s, int64_t ts);
 
 void rp_process(RemotePort *s);
 
