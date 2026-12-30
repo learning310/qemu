@@ -30,25 +30,25 @@ EXTRA_RUNS+=$(MULTIARCH_RUNS)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $< -o $@ $(LDFLAGS)
 
 memory: CFLAGS+=-DCHECK_UNALIGNED=1
-test-cr4: CFLAGS+=-mno-red-zone
-test-wrmsrns: CFLAGS+=-mno-red-zone
-test-lkgs: CFLAGS+=-mno-red-zone
-test-fred-msrs: CFLAGS+=-mno-red-zone
-test-fred-delivery: CFLAGS+=-mno-red-zone
-test-erets: CFLAGS+=-mno-red-zone
-test-eretu: CFLAGS+=-mno-red-zone
-test-fred-syscall: CFLAGS+=-mno-red-zone
-test-fred-sysret: CFLAGS+=-mno-red-zone
-test-fred-far-xfer: CFLAGS+=-mno-red-zone
-test-fred-swapgs: CFLAGS+=-mno-red-zone
-test-fred-nmi: CFLAGS+=-mno-red-zone
-test-fred-rsm: CFLAGS+=-mno-red-zone
-test-fred-rsm-lma0: CFLAGS+=-mno-red-zone -DFRED_RSM_CASE=2
-test-fred-rsm-cpl1: CFLAGS+=-mno-red-zone -DFRED_RSM_CASE=3
-test-fred-rsm-cpl3-iopl: CFLAGS+=-mno-red-zone -DFRED_RSM_CASE=4
-test-fred-triple-fault: CFLAGS+=-mno-red-zone
-test-fred-svm: CFLAGS+=-mno-red-zone
-test-fred-rsm-sti: CFLAGS+=-mno-red-zone
+test-cr4: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-wrmsrns: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-lkgs: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-msrs: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-delivery: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-erets: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-eretu: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-syscall: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-sysret: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-far-xfer: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-swapgs: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-nmi: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-rsm: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-rsm-lma0: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2 -DFRED_RSM_CASE=2
+test-fred-rsm-cpl1: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2 -DFRED_RSM_CASE=3
+test-fred-rsm-cpl3-iopl: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2 -DFRED_RSM_CASE=4
+test-fred-triple-fault: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-svm: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
+test-fred-rsm-sti: CFLAGS+=-mno-red-zone -mno-sse -mno-sse2
 
 test-fred-rsm-lma0 test-fred-rsm-cpl1 test-fred-rsm-cpl3-iopl: \
 		test-fred-rsm.c $(LINK_SCRIPT) $(CRT_OBJS) $(MINILIB_OBJS)
