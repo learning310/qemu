@@ -1602,6 +1602,305 @@ static void char_socket_server_two_clients_test(gconstpointer opaque)
     g_unsetenv("QTEST_SILENT_ERRORS");
 }
 
+#ifndef WIN32
+typedef struct {
+    CharFrontend *be;
+    GThread *main_thread;
+    bool started;
+    int ret;
+    int closed_count;
+    bool closed_on_worker;
+} ShutdownSyncReadData;
+
+static void shutdown_sync_read_event(void *opaque, QEMUChrEvent event)
+{
+    ShutdownSyncReadData *data = opaque;
+
+    if (event == CHR_EVENT_CLOSED) {
+        if (g_thread_self() != data->main_thread) {
+            qatomic_set(&data->closed_on_worker, true);
+        }
+        qatomic_inc(&data->closed_count);
+    }
+}
+
+static void *shutdown_sync_read_worker(void *opaque)
+{
+    ShutdownSyncReadData *data = opaque;
+    uint8_t buf[16];
+
+    qatomic_set(&data->started, true);
+    data->ret = qemu_chr_fe_read_all(data->be, buf, sizeof(buf));
+    return NULL;
+}
+
+static void char_socket_shutdown_sync_read_test(void)
+{
+    g_autofree char *tmp_dir = g_dir_make_tmp("qemu-char-shutdown-XXXXXX",
+                                              NULL);
+    g_autofree char *sock_path = g_build_filename(tmp_dir, "test.sock", NULL);
+    g_autofree char *optstr = g_strdup_printf(
+        "backend=socket,id=shutdown-chr,path=%s,server=on,wait=off", sock_path);
+    QemuOpts *opts;
+    Chardev *chr;
+    CharFrontend be = {0};
+    QIOChannelSocket *client;
+    SocketAddress addr = {
+        .type = SOCKET_ADDRESS_TYPE_UNIX,
+        .u.q_unix.path = sock_path,
+    };
+    ShutdownSyncReadData data = {
+        .be = &be,
+        .main_thread = g_thread_self(),
+    };
+    QemuThread worker;
+
+    g_assert_nonnull(tmp_dir);
+    opts = qemu_opts_parse_noisily(qemu_find_opts("chardev"), optstr, true);
+    g_assert_nonnull(opts);
+    chr = qemu_chr_new_from_opts(opts, NULL, &error_abort);
+    qemu_opts_del(opts);
+    g_assert_nonnull(chr);
+
+    qemu_chr_fe_init(&be, chr, &error_abort);
+    qemu_chr_fe_set_handlers(&be, NULL, NULL, shutdown_sync_read_event,
+                             NULL, &data, NULL, true);
+
+    client = qio_channel_socket_new();
+    qio_channel_socket_connect_sync(client, &addr, &error_abort);
+    qemu_chr_wait_connected(chr, &error_abort);
+
+    qemu_thread_create(&worker, "chr-sync-read", shutdown_sync_read_worker,
+                       &data, QEMU_THREAD_JOINABLE);
+    while (!qatomic_read(&data.started)) {
+        g_usleep(1000);
+    }
+    /* Give the worker thread time to block inside tcp_chr_sync_read(). */
+    g_usleep(50000);
+
+    qemu_chr_fe_shutdown(&be);
+    qemu_thread_join(&worker);
+
+    g_assert_cmpint(data.ret, ==, 0);
+    g_assert_cmpint(qatomic_read(&data.closed_count), ==, 0);
+    g_assert_false(qatomic_read(&data.closed_on_worker));
+
+    qemu_chr_fe_disconnect(&be);
+    g_assert_cmpint(qatomic_read(&data.closed_count), ==, 1);
+    g_assert_false(qatomic_read(&data.closed_on_worker));
+
+    object_unref(OBJECT(client));
+    qemu_chr_fe_deinit(&be, false);
+    object_unparent(OBJECT(chr));
+    unlink(sock_path);
+    g_rmdir(tmp_dir);
+}
+
+static void char_socket_shutdown_sync_read_reconnect_test(void)
+{
+    g_autofree char *tmp_dir = g_dir_make_tmp("qemu-char-reconn-XXXXXX", NULL);
+    g_autofree char *sock_path = g_build_filename(tmp_dir, "test.sock", NULL);
+    g_autofree char *optstr = g_strdup_printf(
+        "backend=socket,id=reconn-chr,path=%s,reconnect-ms=100", sock_path);
+    QIOChannelSocket *listen_ioc, *peer_ioc;
+    SocketAddress addr = {
+        .type = SOCKET_ADDRESS_TYPE_UNIX,
+        .u.q_unix.path = sock_path,
+    };
+    QemuOpts *opts;
+    Chardev *chr;
+    CharFrontend be = {0};
+    ShutdownSyncReadData data = {
+        .be = &be,
+        .main_thread = g_thread_self(),
+    };
+    QemuThread worker;
+
+    g_assert_nonnull(tmp_dir);
+    listen_ioc = qio_channel_socket_new();
+    qio_channel_socket_listen_sync(listen_ioc, &addr, 1, &error_abort);
+
+    opts = qemu_opts_parse_noisily(qemu_find_opts("chardev"), optstr, true);
+    g_assert_nonnull(opts);
+    chr = qemu_chr_new_from_opts(opts, NULL, &error_abort);
+    qemu_opts_del(opts);
+    g_assert_nonnull(chr);
+
+    qemu_chr_fe_init(&be, chr, &error_abort);
+    qemu_chr_fe_set_handlers(&be, NULL, NULL, shutdown_sync_read_event,
+                             NULL, &data, NULL, true);
+
+    peer_ioc = qio_channel_socket_accept(listen_ioc, &error_abort);
+    g_assert_nonnull(peer_ioc);
+    qemu_chr_wait_connected(chr, &error_abort);
+
+    qemu_thread_create(&worker, "chr-sync-read-reconn",
+                       shutdown_sync_read_worker, &data, QEMU_THREAD_JOINABLE);
+    while (!qatomic_read(&data.started)) {
+        g_usleep(1000);
+    }
+    g_usleep(50000);
+
+    qemu_chr_fe_shutdown(&be);
+    qemu_thread_join(&worker);
+
+    g_assert_cmpint(data.ret, ==, 0);
+    g_assert_cmpint(qatomic_read(&data.closed_count), ==, 0);
+    g_assert_false(qatomic_read(&data.closed_on_worker));
+
+    qemu_chr_fe_disconnect(&be);
+    g_assert_cmpint(qatomic_read(&data.closed_count), ==, 1);
+    g_assert_false(qatomic_read(&data.closed_on_worker));
+
+    qemu_chr_fe_deinit(&be, false);
+    object_unparent(OBJECT(chr));
+    object_unref(OBJECT(peer_ioc));
+    object_unref(OBJECT(listen_ioc));
+    unlink(sock_path);
+    g_rmdir(tmp_dir);
+}
+
+static void char_socket_sync_read_nonblocking_write_test(void)
+{
+    g_autofree char *tmp_dir = g_dir_make_tmp("qemu-char-nbwrite-XXXXXX", NULL);
+    g_autofree char *sock_path = g_build_filename(tmp_dir, "test.sock", NULL);
+    g_autofree char *optstr = g_strdup_printf(
+        "backend=socket,id=nbwrite-chr,path=%s,server=on,wait=off", sock_path);
+    QemuOpts *opts;
+    Chardev *chr;
+    CharFrontend be = {0};
+    QIOChannelSocket *client;
+    SocketAddress addr = {
+        .type = SOCKET_ADDRESS_TYPE_UNIX,
+        .u.q_unix.path = sock_path,
+    };
+    ShutdownSyncReadData data = {
+        .be = &be,
+        .main_thread = g_thread_self(),
+    };
+    QemuThread worker;
+    uint8_t chunk[4096];
+    bool hit_eagain = false;
+    int i;
+
+    memset(chunk, 0x5a, sizeof(chunk));
+    g_assert_nonnull(tmp_dir);
+    opts = qemu_opts_parse_noisily(qemu_find_opts("chardev"), optstr, true);
+    g_assert_nonnull(opts);
+    chr = qemu_chr_new_from_opts(opts, NULL, &error_abort);
+    qemu_opts_del(opts);
+    g_assert_nonnull(chr);
+
+    qemu_chr_fe_init(&be, chr, &error_abort);
+    qemu_chr_fe_set_handlers(&be, NULL, NULL, shutdown_sync_read_event,
+                             NULL, &data, NULL, true);
+
+    client = qio_channel_socket_new();
+    qio_channel_socket_connect_sync(client, &addr, &error_abort);
+    qemu_chr_wait_connected(chr, &error_abort);
+
+    qemu_thread_create(&worker, "chr-sync-read-nb", shutdown_sync_read_worker,
+                       &data, QEMU_THREAD_JOINABLE);
+    while (!qatomic_read(&data.started)) {
+        g_usleep(1000);
+    }
+    /* Wait for worker to enter tcp_chr_sync_read(). */
+    g_usleep(50000);
+
+    /*
+     * Peer does not drain the socket, so non-blocking writes must hit EAGAIN
+     * once the send buffer fills rather than blocking forever inside
+     * tcp_chr_write() with chr_write_lock held.
+     */
+    for (i = 0; i < 4096; i++) {
+        int r = qemu_chr_fe_write(&be, chunk, sizeof(chunk));
+        if (r < 0 && errno == EAGAIN) {
+            hit_eagain = true;
+            break;
+        }
+        g_assert_cmpint(r, >, 0);
+    }
+    g_assert_true(hit_eagain);
+
+    qemu_chr_fe_shutdown(&be);
+    qemu_thread_join(&worker);
+    g_assert_cmpint(data.ret, ==, 0);
+
+    qemu_chr_fe_disconnect(&be);
+    object_unref(OBJECT(client));
+    qemu_chr_fe_deinit(&be, false);
+    object_unparent(OBJECT(chr));
+    unlink(sock_path);
+    g_rmdir(tmp_dir);
+}
+
+static void char_socket_sync_read_concurrent_disconnect_test(void)
+{
+    g_autofree char *tmp_dir = g_dir_make_tmp("qemu-char-disc-XXXXXX", NULL);
+    g_autofree char *sock_path = g_build_filename(tmp_dir, "test.sock", NULL);
+    g_autofree char *optstr = g_strdup_printf(
+        "backend=socket,id=disc-chr,path=%s,server=on,wait=off", sock_path);
+    QemuOpts *opts;
+    Chardev *chr;
+    CharFrontend be = {0};
+    QIOChannelSocket *client;
+    SocketAddress addr = {
+        .type = SOCKET_ADDRESS_TYPE_UNIX,
+        .u.q_unix.path = sock_path,
+    };
+    ShutdownSyncReadData data = {
+        .be = &be,
+        .main_thread = g_thread_self(),
+    };
+    QemuThread worker;
+
+    g_assert_nonnull(tmp_dir);
+    opts = qemu_opts_parse_noisily(qemu_find_opts("chardev"), optstr, true);
+    g_assert_nonnull(opts);
+    chr = qemu_chr_new_from_opts(opts, NULL, &error_abort);
+    qemu_opts_del(opts);
+    g_assert_nonnull(chr);
+
+    qemu_chr_fe_init(&be, chr, &error_abort);
+    qemu_chr_fe_set_handlers(&be, NULL, NULL, shutdown_sync_read_event,
+                             NULL, &data, NULL, true);
+
+    for (int i = 0; i < 32; i++) {
+        qatomic_set(&data.started, false);
+        data.ret = 1;
+
+        client = qio_channel_socket_new();
+        qio_channel_socket_connect_sync(client, &addr, &error_abort);
+        qemu_chr_wait_connected(chr, &error_abort);
+
+        qemu_thread_create(&worker, "chr-sync-read-disc",
+                           shutdown_sync_read_worker, &data,
+                           QEMU_THREAD_JOINABLE);
+        while (!qatomic_read(&data.started)) {
+            g_usleep(100);
+        }
+
+        /*
+         * Disconnecting while a worker thread is entering or blocked in
+         * tcp_chr_sync_read() must wake the worker cleanly without closing
+         * ioc->fd underneath qio_channel_wait().
+         */
+        qemu_chr_fe_disconnect(&be);
+        qemu_thread_join(&worker);
+
+        g_assert_cmpint(data.ret, <=, 0);
+        g_assert_cmpint(qatomic_read(&data.closed_count), ==, i + 1);
+        g_assert_false(qatomic_read(&data.closed_on_worker));
+
+        object_unref(OBJECT(client));
+    }
+    qemu_chr_fe_deinit(&be, false);
+    object_unparent(OBJECT(chr));
+    unlink(sock_path);
+    g_rmdir(tmp_dir);
+}
+#endif
+
 
 #if defined(HAVE_CHARDEV_SERIAL) && !defined(WIN32)
 static void char_serial_test(void)
@@ -1982,6 +2281,14 @@ int main(int argc, char **argv)
 #ifndef WIN32
     SOCKET_SERVER_TEST(unix, &unixaddr);
     SOCKET_CLIENT_TEST(unix, &unixaddr);
+    g_test_add_func("/char/socket/shutdown-sync-read",
+                    char_socket_shutdown_sync_read_test);
+    g_test_add_func("/char/socket/shutdown-sync-read-reconnect",
+                    char_socket_shutdown_sync_read_reconnect_test);
+    g_test_add_func("/char/socket/sync-read-nonblocking-write",
+                    char_socket_sync_read_nonblocking_write_test);
+    g_test_add_func("/char/socket/sync-read-concurrent-disconnect",
+                    char_socket_sync_read_concurrent_disconnect_test);
 #endif
 
     g_test_add_func("/char/udp", char_udp_test);

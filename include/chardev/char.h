@@ -296,6 +296,9 @@ struct ChardevClass {
     /* disconnect a connection */
     void (*chr_disconnect)(Chardev *chr);
 
+    /* shut down an active connection without freeing it */
+    void (*chr_shutdown)(Chardev *chr);
+
     /* called by frontend when it can read */
     void (*chr_accept_input)(Chardev *chr);
 

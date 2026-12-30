@@ -139,6 +139,14 @@ void qemu_chr_fe_accept_input(CharFrontend *c);
 void qemu_chr_fe_disconnect(CharFrontend *c);
 
 /**
+ * qemu_chr_fe_shutdown:
+ *
+ * Shut down the active I/O channel to unblock any synchronous reader
+ * without closing or freeing the underlying connection.
+ */
+void qemu_chr_fe_shutdown(CharFrontend *c);
+
+/**
  * qemu_chr_fe_wait_connected:
  *
  * Wait for character backend to be connected, return < 0 on error or

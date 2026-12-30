@@ -377,3 +377,12 @@ void qemu_chr_fe_disconnect(CharFrontend *c)
         CHARDEV_GET_CLASS(chr)->chr_disconnect(chr);
     }
 }
+
+void qemu_chr_fe_shutdown(CharFrontend *c)
+{
+    Chardev *chr = c->chr;
+
+    if (chr && CHARDEV_GET_CLASS(chr)->chr_shutdown) {
+        CHARDEV_GET_CLASS(chr)->chr_shutdown(chr);
+    }
+}

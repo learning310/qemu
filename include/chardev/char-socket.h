@@ -63,6 +63,8 @@ struct SocketChardev {
     int *write_msgfds;
     size_t write_msgfds_num;
     bool registered_yank;
+    bool shutting_down;
+    unsigned int sync_read_inflight;
 
     SocketAddress *addr;
     bool is_listen;
