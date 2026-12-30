@@ -51,6 +51,7 @@
 
 #define RP_VERSION_MAJOR 4
 #define RP_VERSION_MINOR 3
+#define RP_MAX_PKT_LEN   (64 * 1024 * 1024)
 
 /* Could be auto generated.  */
 enum rp_cmd {
@@ -271,7 +272,6 @@ struct rp_peer_state {
     void *opaque;
 
     struct rp_pkt pkt;
-    bool hdr_used;
 
     struct rp_version version;
 
@@ -285,7 +285,6 @@ struct rp_peer_state {
     int64_t clk_base;
 
     struct rp_cfg_state local_cfg;
-    struct rp_cfg_state peer_cfg;
 };
 
 const char *rp_cmd_to_string(enum rp_cmd cmd);
@@ -329,18 +328,26 @@ rp_busaccess_dataptr(struct rp_pkt_busaccess *pkt)
  * the entire packet in a linear buffer.
  */
 static inline unsigned char *
-rp_busaccess_tx_dataptr(struct rp_peer_state *peer,
-                        struct rp_pkt_busaccess_ext_base *pkt)
+rp_busaccess_tx_dataptr_ext(struct rp_peer_state *peer,
+                            struct rp_pkt_busaccess_ext_base *pkt,
+                            uint64_t attr)
 {
     unsigned char *p = (unsigned char *) pkt;
 
-    if (peer->caps.busaccess_ext_base) {
+    if (peer->caps.busaccess_ext_base || (attr & RP_BUS_ATTR_EXT_BASE)) {
         /* We always put our data right after the header.  */
         return p + sizeof *pkt;
     } else {
         /* Right after the old packet layout.  */
         return p + sizeof(struct rp_pkt_busaccess);
     }
+}
+
+static inline unsigned char *
+rp_busaccess_tx_dataptr(struct rp_peer_state *peer,
+                        struct rp_pkt_busaccess_ext_base *pkt)
+{
+    return rp_busaccess_tx_dataptr_ext(peer, pkt, 0);
 }
 
 /*
@@ -353,11 +360,21 @@ rp_busaccess_rx_dataptr(struct rp_peer_state *peer,
                         struct rp_pkt_busaccess_ext_base *pkt)
 {
     unsigned char *p = (unsigned char *) pkt;
+    size_t pkt_total = sizeof pkt->hdr + (size_t)pkt->hdr.len;
 
     if (pkt->attributes & RP_BUS_ATTR_EXT_BASE) {
+        if (pkt->data_offset < sizeof *pkt ||
+            pkt->data_offset > pkt_total ||
+            pkt->len > pkt_total - pkt->data_offset) {
+            return NULL;
+        }
         return p + pkt->data_offset;
     } else {
         /* Right after the old packet layout.  */
+        if (pkt_total < sizeof(struct rp_pkt_busaccess) ||
+            pkt->len > pkt_total - sizeof(struct rp_pkt_busaccess)) {
+            return NULL;
+        }
         return p + sizeof(struct rp_pkt_busaccess);
     }
 }
@@ -367,15 +384,29 @@ rp_busaccess_byte_en_ptr(struct rp_peer_state *peer,
                          struct rp_pkt_busaccess_ext_base *pkt)
 {
     unsigned char *p = (unsigned char *) pkt;
+    size_t pkt_total = sizeof pkt->hdr + (size_t)pkt->hdr.len;
 
-    if ((pkt->attributes & RP_BUS_ATTR_EXT_BASE)
-        && pkt->byte_enable_len) {
-        assert(pkt->byte_enable_offset >= sizeof *pkt);
-        assert(pkt->byte_enable_offset + pkt->byte_enable_len
-               <= pkt->hdr.len + sizeof pkt->hdr);
+    if ((pkt->attributes & RP_BUS_ATTR_EXT_BASE) && pkt->byte_enable_len) {
+        if (pkt->byte_enable_offset < sizeof *pkt ||
+            pkt->byte_enable_offset > pkt_total ||
+            pkt->byte_enable_len > pkt_total - pkt->byte_enable_offset) {
+            return NULL;
+        }
         return p + pkt->byte_enable_offset;
     }
     return NULL;
+}
+
+static inline uint64_t
+rp_busaccess_master_id(const struct rp_pkt *pkt)
+{
+    uint64_t master_id = pkt->busaccess.master_id;
+
+    if (pkt->busaccess.attributes & RP_BUS_ATTR_EXT_BASE) {
+        master_id |= (uint64_t)pkt->busaccess_ext_base.master_id_31_16 << 16;
+        master_id |= (uint64_t)pkt->busaccess_ext_base.master_id_63_32 << 32;
+    }
+    return master_id;
 }
 
 size_t __attribute__ ((deprecated))
@@ -430,9 +461,9 @@ rp_encode_busaccess_in_rsp_init(struct rp_encode_busaccess_in *in,
     in->id = pkt->hdr.id;
     in->flags = pkt->hdr.flags | RP_PKT_FLAGS_response;
     in->dev = pkt->hdr.dev;
-    /* FIXME: Propagate all master_id fields?  */
-    in->master_id = pkt->busaccess.master_id;
+    in->master_id = rp_busaccess_master_id(pkt);
     in->addr = pkt->busaccess.addr;
+    in->attr = pkt->busaccess.attributes & RP_BUS_ATTR_EXT_BASE;
     in->size = pkt->busaccess.len;
     in->width = pkt->busaccess.width;
     in->stream_width = pkt->busaccess.stream_width;

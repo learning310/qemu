@@ -41,7 +41,9 @@ static const char *rp_cmd_names[RP_CMD_max + 1] = {
 
 const char *rp_cmd_to_string(enum rp_cmd cmd)
 {
-    assert(cmd <= RP_CMD_max);
+    if ((unsigned int)cmd > RP_CMD_max || !rp_cmd_names[cmd]) {
+        return "unknown";
+    }
     return rp_cmd_names[cmd];
 }
 
@@ -61,36 +63,46 @@ int rp_decode_hdr(struct rp_pkt *pkt)
 int rp_decode_payload(struct rp_pkt *pkt)
 {
     int used = 0;
-    /* Master_id has an odd decoding due to historical reasons.  */
-    uint64_t master_id;
 
     switch (pkt->hdr.cmd) {
     case RP_CMD_hello:
-        assert(pkt->hdr.len >= sizeof pkt->hello.version);
+        if (pkt->hdr.len < sizeof pkt->hello.version) {
+            return 0;
+        }
         pkt->hello.version.major = be16_to_cpu(pkt->hello.version.major);
         pkt->hello.version.minor = be16_to_cpu(pkt->hello.version.minor);
         used += sizeof pkt->hello.version;
 
         if ((pkt->hdr.len - used) >= sizeof pkt->hello.caps) {
+            size_t pkt_total = sizeof pkt->hdr + pkt->hdr.len;
+            size_t caps_bytes;
             void *offset;
             int i;
 
             pkt->hello.caps.offset = be32_to_cpu(pkt->hello.caps.offset);
             pkt->hello.caps.len = be16_to_cpu(pkt->hello.caps.len);
-
-            offset = (char *)pkt + pkt->hello.caps.offset;
-            for (i = 0; i < pkt->hello.caps.len; i++) {
-                uint32_t cap;
-
-                /*
-                 * We don't know if offset is 32bit aligned so use
-                 * memcpy to do the endian conversion.
-                 */
-                memcpy(&cap, offset + i * sizeof cap, sizeof cap);
-                cap = be32_to_cpu(cap);
-                memcpy(offset + i * sizeof cap, &cap, sizeof cap);
-            }
             used += sizeof pkt->hello.caps;
+
+            caps_bytes = (size_t)pkt->hello.caps.len * sizeof(uint32_t);
+            if (pkt->hello.caps.offset < sizeof pkt->hdr + used ||
+                pkt->hello.caps.offset > pkt_total ||
+                caps_bytes > pkt_total - pkt->hello.caps.offset) {
+                pkt->hello.caps.offset = 0;
+                pkt->hello.caps.len = 0;
+            } else {
+                offset = (char *)pkt + pkt->hello.caps.offset;
+                for (i = 0; i < pkt->hello.caps.len; i++) {
+                    uint32_t cap;
+
+                    /*
+                     * We don't know if offset is 32bit aligned so use
+                     * memcpy to do the endian conversion.
+                     */
+                    memcpy(&cap, offset + i * sizeof cap, sizeof cap);
+                    cap = be32_to_cpu(cap);
+                    memcpy(offset + i * sizeof cap, &cap, sizeof cap);
+                }
+            }
         } else {
             pkt->hello.caps.offset = 0;
             pkt->hello.caps.len = 0;
@@ -103,34 +115,65 @@ int rp_decode_payload(struct rp_pkt *pkt)
         used = pkt->hdr.len;
         break;
     case RP_CMD_write:
-    case RP_CMD_read:
-        assert(pkt->hdr.len >= sizeof pkt->busaccess - sizeof pkt->hdr);
+    case RP_CMD_read: {
+        size_t pkt_total = sizeof pkt->hdr + (size_t)pkt->hdr.len;
+        bool has_data =
+            (pkt->hdr.cmd == RP_CMD_write &&
+             !(pkt->hdr.flags & RP_PKT_FLAGS_response)) ||
+            (pkt->hdr.cmd == RP_CMD_read &&
+             (pkt->hdr.flags & RP_PKT_FLAGS_response));
+
+        if (pkt->hdr.len < sizeof pkt->busaccess - sizeof pkt->hdr) {
+            return 0;
+        }
         pkt->busaccess.timestamp = be64_to_cpu(pkt->busaccess.timestamp);
         pkt->busaccess.addr = be64_to_cpu(pkt->busaccess.addr);
         pkt->busaccess.attributes = be64_to_cpu(pkt->busaccess.attributes);
         pkt->busaccess.len = be32_to_cpu(pkt->busaccess.len);
         pkt->busaccess.width = be32_to_cpu(pkt->busaccess.width);
         pkt->busaccess.stream_width = be32_to_cpu(pkt->busaccess.stream_width);
-        master_id = be16_to_cpu(pkt->busaccess.master_id);
+        pkt->busaccess.master_id = be16_to_cpu(pkt->busaccess.master_id);
 
         used += sizeof pkt->busaccess - sizeof pkt->hdr;
 
         if (pkt->busaccess.attributes & RP_BUS_ATTR_EXT_BASE) {
             struct rp_pkt_busaccess_ext_base *pext = &pkt->busaccess_ext_base;
 
-            assert(pkt->hdr.len >= sizeof *pext - sizeof pkt->hdr);
-            master_id |= (uint64_t)be16_to_cpu(pext->master_id_31_16) << 16;
-            master_id |= (uint64_t)be32_to_cpu(pext->master_id_63_32) << 32;
+            if (pkt->hdr.len < sizeof *pext - sizeof pkt->hdr) {
+                return 0;
+            }
+            pext->master_id_31_16 = be16_to_cpu(pext->master_id_31_16);
+            pext->master_id_63_32 = be32_to_cpu(pext->master_id_63_32);
             pext->data_offset = be32_to_cpu(pext->data_offset);
             pext->next_offset = be32_to_cpu(pext->next_offset);
             pext->byte_enable_offset = be32_to_cpu(pext->byte_enable_offset);
             pext->byte_enable_len = be32_to_cpu(pext->byte_enable_len);
 
+            if (pext->byte_enable_len &&
+                (pext->byte_enable_offset < sizeof *pext ||
+                 pext->byte_enable_offset > pkt_total ||
+                 pext->byte_enable_len >
+                 pkt_total - pext->byte_enable_offset)) {
+                return 0;
+            }
+            if (has_data &&
+                (pext->data_offset < sizeof *pext ||
+                 pext->data_offset > pkt_total ||
+                 pkt->busaccess.len > pkt_total - pext->data_offset)) {
+                return 0;
+            }
+
             used += sizeof *pext - sizeof pkt->busaccess;
+        } else if (has_data &&
+                   pkt->busaccess.len > pkt_total - sizeof pkt->busaccess) {
+            return 0;
         }
-        pkt->busaccess.master_id = master_id;
         break;
+    }
     case RP_CMD_interrupt:
+        if (pkt->hdr.len < sizeof pkt->interrupt - sizeof pkt->hdr) {
+            return 0;
+        }
         pkt->interrupt.timestamp = be64_to_cpu(pkt->interrupt.timestamp);
         pkt->interrupt.vector = be64_to_cpu(pkt->interrupt.vector);
         pkt->interrupt.line = be32_to_cpu(pkt->interrupt.line);
@@ -138,7 +181,10 @@ int rp_decode_payload(struct rp_pkt *pkt)
         used += pkt->hdr.len;
         break;
     case RP_CMD_sync:
-        pkt->sync.timestamp = be64_to_cpu(pkt->interrupt.timestamp);
+        if (pkt->hdr.len < sizeof pkt->sync - sizeof pkt->hdr) {
+            return 0;
+        }
+        pkt->sync.timestamp = be64_to_cpu(pkt->sync.timestamp);
         used += pkt->hdr.len;
         break;
     default:
@@ -173,6 +219,7 @@ size_t rp_encode_hello_caps(uint32_t id, uint32_t dev, struct rp_pkt_hello *pkt,
     /* Feature list is appeneded right after the hello packet.  */
     pkt->caps.offset = cpu_to_be32(sizeof *pkt);
     pkt->caps.len = cpu_to_be16(caps_len);
+    pkt->caps.reserved0 = 0;
 
     for (i = 0; i < caps_len; i++) {
         uint32_t cap;
@@ -273,7 +320,7 @@ size_t rp_encode_busaccess(struct rp_peer_state *peer,
      */
     if (!peer->caps.busaccess_ext_base && !(in->attr & RP_BUS_ATTR_EXT_BASE)) {
         /* Old layout.  */
-        assert(in->master_id < UINT16_MAX);
+        assert(in->master_id <= UINT16_MAX);
 
         rp_encode_hdr(&pkt->hdr, in->cmd, in->id, in->dev,
                   sizeof *pkt_v4_0 - sizeof pkt->hdr + hsize, in->flags);
@@ -356,7 +403,7 @@ void rp_process_caps(struct rp_peer_state *peer,
 {
     int i;
 
-    assert(peer->caps.busaccess_ext_base == false);
+    memset(&peer->caps, 0, sizeof(peer->caps));
 
     for (i = 0; i < caps_len; i++) {
         uint32_t cap;
@@ -378,14 +425,22 @@ void rp_process_caps(struct rp_peer_state *peer,
 }
 
 
+#define RP_DPKT_SHRINK_THRESHOLD (64 * 1024)
+#define RP_DPKT_SHRINK_TARGET    (sizeof(struct rp_pkt) + 1024)
+
 void rp_dpkt_alloc(RemotePortDynPkt *dpkt, size_t size)
 {
     if (dpkt->size < size) {
         char *u8;
-        dpkt->pkt = realloc(dpkt->pkt, size);
+        dpkt->pkt = g_realloc(dpkt->pkt, size);
         u8 = (void *) dpkt->pkt;
         memset(u8 + dpkt->size, 0, size - dpkt->size);
         dpkt->size = size;
+    } else if (dpkt->size > RP_DPKT_SHRINK_THRESHOLD &&
+               size <= RP_DPKT_SHRINK_THRESHOLD) {
+        size_t new_size = MAX(size, sizeof(*dpkt->pkt));
+        dpkt->pkt = g_realloc(dpkt->pkt, new_size);
+        dpkt->size = new_size;
     }
 }
 
@@ -411,10 +466,15 @@ void rp_dpkt_invalidate(RemotePortDynPkt *dpkt)
 {
     assert(rp_dpkt_is_valid(dpkt));
     dpkt->pkt->hdr.len = 0;
+    if (dpkt->size > RP_DPKT_SHRINK_THRESHOLD) {
+        dpkt->pkt = g_realloc(dpkt->pkt, RP_DPKT_SHRINK_TARGET);
+        dpkt->size = RP_DPKT_SHRINK_TARGET;
+    }
 }
 
-inline void rp_dpkt_free(RemotePortDynPkt *dpkt)
+void rp_dpkt_free(RemotePortDynPkt *dpkt)
 {
     dpkt->size = 0;
-    free(dpkt->pkt);
+    g_free(dpkt->pkt);
+    dpkt->pkt = NULL;
 }
