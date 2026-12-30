@@ -214,11 +214,17 @@ asm(
     "l2_guest_int80:\n"
     "    int $0x80\n"
     "    vmmcall\n"
+    "l2_guest_cr4_reserved:\n"
+    "    movq %cr4, %rax\n"
+    "    btsq $63, %rax\n"
+    "    movq %rax, %cr4\n"
+    "    vmmcall\n"
 );
 
 extern char fred_svm_entry[];
 extern char l2_guest_code[];
 extern char l2_guest_int80[];
+extern char l2_guest_cr4_reserved[];
 
 int main(void)
 {
@@ -451,6 +457,43 @@ int main(void)
     check(l2_vmcb.control.exit_code == SVM_EXIT_VMMCALL &&
           captured_frame.err == 0x5678ULL,
           "FRED delivery masks exception error code to 16 bits");
+
+    /*
+     * Writing a reserved CR4 bit inside an SVM guest must raise #GP(0)
+     * in the guest rather than triggering SVM_EXIT_ERR (VMEXIT_INVALID).
+     */
+    l2_vmcb.control.intercept = SVM_INTERCEPT_VMRUN | SVM_INTERCEPT_VMMCALL;
+    l2_vmcb.control.intercept_exceptions = (1U << 13); /* #GP */
+    l2_vmcb.control.event_inj = 0;
+    l2_vmcb.control.event_inj_err = 0;
+    l2_vmcb.control.exit_code = 0;
+    l2_vmcb.control.exit_info_1 = ~0ULL;
+    l2_vmcb.save.rip = (uint64_t)l2_guest_cr4_reserved;
+    l2_vmcb.save.rsp = (uint64_t)(fred_stack0 + sizeof(fred_stack0));
+    asm volatile(
+        "pushq %%rbx\n"
+        "pushq %%rbp\n"
+        "pushq %%r12\n"
+        "pushq %%r13\n"
+        "pushq %%r14\n"
+        "pushq %%r15\n"
+        "movq %0, %%rax\n"
+        "vmload %%rax\n"
+        "vmrun %%rax\n"
+        "vmsave %%rax\n"
+        "popq %%r15\n"
+        "popq %%r14\n"
+        "popq %%r13\n"
+        "popq %%r12\n"
+        "popq %%rbp\n"
+        "popq %%rbx\n"
+        :
+        : "r"((uint64_t)&l2_vmcb)
+        : "rax", "rcx", "rdx", "rsi", "rdi",
+          "r8", "r9", "r10", "r11", "cc", "memory");
+    check(l2_vmcb.control.exit_code == SVM_EXIT_EXCP_GP &&
+          l2_vmcb.control.exit_info_1 == 0,
+          "Reserved CR4 write in SVM guest raises #GP(0), not SVM_EXIT_ERR");
 
     if (test_failures) {
         ml_printf("test-fred-svm: FAILED (%d)\n", test_failures);
