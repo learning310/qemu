@@ -614,6 +614,37 @@ static void test_sti_shadow(void)
     check((cap.frame.ss & FRED_SS_STI) == 0,
           "HWEXC after MOV SS has fred_ss.sti == 0");
 
+    /*
+     * CLI; MOV SS; STI; UD2 -> STI executes with IF == 0 inside MOV SS shadow
+     * and must still establish an STI shadow for the following instruction
+     * (Intel FRED Spec Section 5.2.1 footnote 1 & Appendix A.1).
+     */
+    RUN_FRED_EVENT(
+        "cli\n"
+        "movw %0, %%ax\n"
+        "movw %%ax, %%ss\n"
+        "sti\n"
+        "ud2\n",
+        :
+        : "i"(SEL_KDATA)
+        : "rax", "rcx", "rdx", "rsi", "rdi",
+          "r8", "r9", "r10", "r11", "cc", "memory");
+    check((cap.frame.ss & FRED_SS_STI) != 0,
+          "HWEXC after CLI;MOV SS;STI has fred_ss.sti == 1");
+
+    /* CLI; STI; STI; UD2 -> second STI sees IF == 1 and clears STI shadow */
+    RUN_FRED_EVENT(
+        "cli\n"
+        "sti\n"
+        "sti\n"
+        "ud2\n",
+        :
+        :
+        : "rax", "rcx", "rdx", "rsi", "rdi",
+          "r8", "r9", "r10", "r11", "cc", "memory");
+    check((cap.frame.ss & FRED_SS_STI) == 0,
+          "HWEXC after CLI;STI;STI has fred_ss.sti == 0");
+
     /* CLI; STI; INT $0x55 -> fred_ss.sti == 0 (software event clears STI) */
     RUN_FRED_EVENT(
         "cli\n"

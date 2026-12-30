@@ -169,6 +169,12 @@ typedef struct DisasContext {
  */
 #define DISAS_EOB_RECHECK_TF   DISAS_TARGET_4
 
+/*
+ * Point EIP to next instruction; STI has already updated HF_INHIBIT_IRQ
+ * and HF2_STI_INHIBIT based on whether IF transitioned from 0 to 1.
+ */
+#define DISAS_EOB_STI          DISAS_TARGET_5
+
 /* The environment in which user-only runs is constrained. */
 #ifdef CONFIG_USER_ONLY
 #define PE(S)     true
@@ -2000,7 +2006,9 @@ gen_eob(DisasContext *s, int mode)
 
     /* If several instructions disable interrupts, only the first does it.  */
     inhibit_reset = false;
-    if (s->flags & HF_INHIBIT_IRQ_MASK) {
+    if (mode == DISAS_EOB_STI) {
+        /* gen_STI() already updated HF_INHIBIT_IRQ and HF2_STI_INHIBIT. */
+    } else if (s->flags & HF_INHIBIT_IRQ_MASK) {
         gen_reset_hflag(s, HF_INHIBIT_IRQ_MASK);
         gen_reset_hflag2(HF2_STI_INHIBIT_MASK);
         inhibit_reset = true;
@@ -3661,6 +3669,7 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
         break;
     case DISAS_EOB_NEXT:
     case DISAS_EOB_INHIBIT_IRQ:
+    case DISAS_EOB_STI:
         assert(dc->base.pc_next == dc->pc);
         gen_update_eip_cur(dc);
         /* fall through */
