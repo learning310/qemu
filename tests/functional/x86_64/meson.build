@@ -16,6 +16,7 @@ tests_x86_64_system_quick = [
   'mem_addr_space',
   'migration',
   'pc_cpu_hotplug_props',
+  'remote_port',
   'virtio_version',
   'vmstate',
 ]

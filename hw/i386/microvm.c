@@ -32,6 +32,8 @@
 
 #include "hw/core/loader.h"
 #include "hw/core/irq.h"
+#include "hw/core/remote-port-memory-master.h"
+#include "hw/core/remote-port-gpio.h"
 #include "hw/i386/kvm/clock.h"
 #include "hw/i386/microvm.h"
 #include "hw/i386/x86.h"
@@ -419,16 +421,24 @@ static void microvm_fix_kernel_cmdline(MachineState *machine)
 static void microvm_device_pre_plug_cb(HotplugHandler *hotplug_dev,
                                        DeviceState *dev, Error **errp)
 {
-    X86CPU *cpu = X86_CPU(dev);
+    if (object_dynamic_cast(OBJECT(dev), TYPE_CPU)) {
+        X86CPU *cpu = X86_CPU(dev);
 
-    cpu->host_phys_bits = true; /* need reliable phys-bits */
-    x86_cpu_pre_plug(hotplug_dev, dev, errp);
+        cpu->host_phys_bits = true; /* need reliable phys-bits */
+        x86_cpu_pre_plug(hotplug_dev, dev, errp);
+    }
 }
 
 static void microvm_device_plug_cb(HotplugHandler *hotplug_dev,
                                    DeviceState *dev, Error **errp)
 {
-    x86_cpu_plug(hotplug_dev, dev, errp);
+    if (object_dynamic_cast(OBJECT(dev), TYPE_CPU)) {
+        x86_cpu_plug(hotplug_dev, dev, errp);
+    } else if (object_dynamic_cast(OBJECT(dev), TYPE_REMOTE_PORT_MEMORY_MASTER)) {
+        x86_remote_port_mm_plug(dev, errp);
+    } else if (object_dynamic_cast(OBJECT(dev), TYPE_REMOTE_PORT_GPIO)) {
+        x86_remote_port_gpio_plug(X86_MACHINE(hotplug_dev), dev, errp);
+    }
 }
 
 static void microvm_device_unplug_request_cb(HotplugHandler *hotplug_dev,
@@ -446,7 +456,9 @@ static void microvm_device_unplug_cb(HotplugHandler *hotplug_dev,
 static HotplugHandler *microvm_get_hotplug_handler(MachineState *machine,
                                                    DeviceState *dev)
 {
-    if (object_dynamic_cast(OBJECT(dev), TYPE_CPU)) {
+    if (object_dynamic_cast(OBJECT(dev), TYPE_CPU) ||
+        object_dynamic_cast(OBJECT(dev), TYPE_REMOTE_PORT_MEMORY_MASTER) ||
+        object_dynamic_cast(OBJECT(dev), TYPE_REMOTE_PORT_GPIO)) {
         return HOTPLUG_HANDLER(machine);
     }
     return NULL;
