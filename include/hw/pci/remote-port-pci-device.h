@@ -27,6 +27,7 @@
 OBJECT_DECLARE_SIMPLE_TYPE(RemotePortPCIDevice, REMOTE_PORT_PCI_DEVICE)
 
 #define RP_PCI_MAX_BARS         6
+#define RP_PCI_MAX_MSI_VECTORS  32
 #define RP_PCI_MAX_MSIX_VECTORS (PCI_MSIX_FLAGS_QSIZE + 1)
 
 #define RP_PCI_DEV_CONFIG   0
@@ -66,6 +67,7 @@ struct RemotePortPCIDevice {
     uint64_t reset_hold_ns;
     int64_t reset_assert_clk;
 
+    uint32_t msi_vectors;
     uint32_t msix_vectors;
     int32_t msix_bar;
     DECLARE_BITMAP(irq_levels, RP_PCI_MAX_MSIX_VECTORS);

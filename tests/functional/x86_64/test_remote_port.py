@@ -1356,6 +1356,69 @@ class RemotePortTest(QemuSystemTest):
         )
         self.assertTrue(seen.get("ok"))
 
+    def test_pci_msi_validation_and_notify(self):
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,msi-vectors=3"],
+            "msi-vectors (3) must be 0 or a power of 2",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,msi-vectors=64"],
+            "msi-vectors (64) must be 0 or a power of 2",
+        )
+
+        msi_enabled_ev = threading.Event()
+        msi_irq_done = threading.Event()
+        msi_disabled_ev = threading.Event()
+
+        def qtest(qt):
+            msi_cap = qt.pci_find_cap(0, 4, 0, PCI_CAP_ID_MSI)
+            self.assertIsNotNone(msi_cap, "Expected MSI capability")
+            # Program 64-bit MSI address/data and enable MSI (bit 0) + 4 vecs
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)  # Bus Master
+            qt.pci_cfg_writel(0, 4, 0, msi_cap + 0x04, 0xfee00000)
+            qt.pci_cfg_writel(0, 4, 0, msi_cap + 0x08, 0x00000000)
+            qt.pci_cfg_writew(0, 4, 0, msi_cap + 0x0c, 0x0040)
+            ctrl = qt.pci_cfg_readw(0, 4, 0, msi_cap + 0x02)
+            # Enable MSI (bit 0) and allocate 4 vectors (bits 6:4 = 2)
+            qt.pci_cfg_writew(0, 4, 0, msi_cap + 0x02,
+                              (ctrl & ~0x0070) | 0x0021)
+            msi_enabled_ev.set()
+            self.assertTrue(msi_irq_done.wait(timeout=4))
+            # Disable MSI -> exercises INTx fallback path
+            qt.pci_cfg_writew(0, 4, 0, msi_cap + 0x02, ctrl & ~0x0001)
+            msi_disabled_ev.set()
+
+        def peer(conn):
+            self.assertTrue(msi_enabled_ev.wait(timeout=4))
+            # Valid MSI vector 1
+            conn.sendall(_pack_interrupt(501, 0, RP_PCI_DEV_IRQ, line=1, val=1))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, 501))
+            self.assertTrue(rsp[3] & RP_PKT_FLAGS_RESPONSE)
+
+            # Out-of-range MSI vector 10 -> logged, no crash, still replies
+            conn.sendall(_pack_interrupt(502, 0, RP_PCI_DEV_IRQ,
+                                         line=10, val=1))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, 502))
+            self.assertTrue(rsp[3] & RP_PKT_FLAGS_RESPONSE)
+
+            msi_irq_done.set()
+            self.assertTrue(msi_disabled_ev.wait(timeout=4))
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4,"
+                           "msi-vectors=4,irq-pin=1",
+            ],
+            qtest, peer,
+        )
+
     def test_pci_hybrid_pcie_vs_conventional(self):
         self.require_device("remote-port")
         self.require_device("remote-port-pci-device")
@@ -1552,6 +1615,37 @@ class RemotePortTest(QemuSystemTest):
             self.assertEqual((attrs >> 8) & 0xf, RP_RESP_ADDR_ERROR)
 
         self._run_with_peer(["-S"], peer)
+
+    def test_irq_pin_zero_and_hello(self):
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        def peer(conn):
+            pkt = _recv_pkt(conn)
+            self.assertIsNotNone(pkt)
+            self.assertEqual(pkt[0], RP_CMD_HELLO)
+            self.assertEqual(pkt[1], 24)
+            self.assertEqual(struct.unpack(">3I", pkt[5][12:24]),
+                             (CAP_BUSACCESS_EXT_BASE,
+                              CAP_BUSACCESS_EXT_BYTE_EN,
+                              CAP_WIRE_POSTED_UPDATES))
+            _send_hello(conn)
+            time.sleep(0.1)
+            # Send non-posted INTx assert/deassert with irq-pin=0 -> must not
+            # crash and must still reply
+            for pid, val in ((750, 1), (751, 0)):
+                conn.sendall(_pack_interrupt(pid, 0, RP_PCI_DEV_IRQ,
+                                             line=0, val=val))
+                rsp = _recv_pkt(conn)
+                self.assertIsNotNone(rsp)
+                self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, pid))
+                self.assertTrue(rsp[3] & RP_PKT_FLAGS_RESPONSE)
+
+        self._run_with_peer(
+            ["-S", "-device",
+             "remote-port-pci-device,rp-adaptor0=rp0,irq-pin=0,msi-vectors=1"],
+            peer,
+        )
 
     def test_irq_pin_out_of_range_rejected(self):
         self.require_device("remote-port")
@@ -2164,6 +2258,118 @@ class RemotePortTest(QemuSystemTest):
                            "rp-chan0=10,addr=0x4",
             ],
             qtest, peer, caps_list=(),
+        )
+
+    def test_pci_msi_disable_restores_held_intx(self):
+        """Disabling MSI must restore a still-held INTx level, and stay clear if lowered."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        intx_asserted = threading.Event()
+        msi_reenabled = threading.Event()
+        intx_lowered = threading.Event()
+        done = threading.Event()
+
+        def qtest(qt):
+            msi_cap = qt.pci_find_cap(0, 4, 0, PCI_CAP_ID_MSI)
+            self.assertIsNotNone(msi_cap)
+            ctrl = qt.pci_cfg_readw(0, 4, 0, msi_cap + 0x02)
+
+            self.assertTrue(intx_asserted.wait(timeout=4))
+            status = qt.pci_cfg_readw(0, 4, 0, 0x06)
+            self.assertEqual(status & 0x0008, 0x0008,
+                             f"Expected INTx asserted before MSI enable: 0x{status:04x}")
+
+            # Enable MSI -> PCI core deasserts INTx
+            qt.pci_cfg_writew(0, 4, 0, msi_cap + 0x02, ctrl | 0x0001)
+            status = qt.pci_cfg_readw(0, 4, 0, 0x06)
+            self.assertEqual(status & 0x0008, 0,
+                             f"Expected INTx deasserted when MSI enabled: 0x{status:04x}")
+
+            # Disable MSI while line 0 is still held high -> INTx must be restored
+            qt.pci_cfg_writew(0, 4, 0, msi_cap + 0x02, ctrl & ~0x0001)
+            status = qt.pci_cfg_readw(0, 4, 0, 0x06)
+            self.assertEqual(status & 0x0008, 0x0008,
+                             f"Held INTx not restored after MSI disable: 0x{status:04x}")
+
+            # Re-enable MSI, let peer lower line 0, then disable MSI -> INTx must stay clear
+            qt.pci_cfg_writew(0, 4, 0, msi_cap + 0x02, ctrl | 0x0001)
+            msi_reenabled.set()
+            self.assertTrue(intx_lowered.wait(timeout=4))
+            qt.pci_cfg_writew(0, 4, 0, msi_cap + 0x02, ctrl & ~0x0001)
+            status = qt.pci_cfg_readw(0, 4, 0, 0x06)
+            self.assertEqual(status & 0x0008, 0,
+                             f"Stale INTx asserted after line lowered under MSI: 0x{status:04x}")
+            done.set()
+
+        def peer(conn):
+            conn.sendall(_pack_interrupt(1610, 0, RP_PCI_DEV_IRQ, line=0, val=1))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, 1610))
+            intx_asserted.set()
+
+            self.assertTrue(msi_reenabled.wait(timeout=4))
+            conn.sendall(_pack_interrupt(1611, 0, RP_PCI_DEV_IRQ, line=0, val=0))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, 1611))
+            intx_lowered.set()
+
+            self.assertTrue(done.wait(timeout=4))
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4,"
+                           "msi-vectors=4,irq-pin=1",
+            ],
+            qtest, peer,
+        )
+
+    def test_pci_msi_disable_no_spurious_intx(self):
+        """MSI interrupts must not pollute irq_levels and trigger INTx on disable."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        msi_enabled_ev = threading.Event()
+        msi_irq_done = threading.Event()
+        msi_disabled_ev = threading.Event()
+
+        def qtest(qt):
+            msi_cap = qt.pci_find_cap(0, 4, 0, PCI_CAP_ID_MSI)
+            self.assertIsNotNone(msi_cap)
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)  # Bus Master
+            qt.pci_cfg_writel(0, 4, 0, msi_cap + 0x04, 0xfee00000)
+            qt.pci_cfg_writel(0, 4, 0, msi_cap + 0x08, 0x00000000)
+            qt.pci_cfg_writew(0, 4, 0, msi_cap + 0x0c, 0x0040)
+            ctrl = qt.pci_cfg_readw(0, 4, 0, msi_cap + 0x02)
+            qt.pci_cfg_writew(0, 4, 0, msi_cap + 0x02,
+                              (ctrl & ~0x0070) | 0x0021)
+            msi_enabled_ev.set()
+            self.assertTrue(msi_irq_done.wait(timeout=4))
+            # Disable MSI and verify PCI_STATUS_INTERRUPT (bit 3) stays clear.
+            qt.pci_cfg_writew(0, 4, 0, msi_cap + 0x02, ctrl & ~0x0001)
+            status = qt.pci_cfg_readw(0, 4, 0, 0x06)
+            self.assertEqual(status & 0x0008, 0,
+                             f"Spurious INTx asserted after MSI disable: 0x{status:04x}")
+            msi_disabled_ev.set()
+
+        def peer(conn):
+            self.assertTrue(msi_enabled_ev.wait(timeout=4))
+            # Edge-triggered MSI pulse (val=1 only, no val=0).
+            conn.sendall(_pack_interrupt(1601, 0, RP_PCI_DEV_IRQ, line=1, val=1))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, 1601))
+            msi_irq_done.set()
+            self.assertTrue(msi_disabled_ev.wait(timeout=4))
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4,"
+                           "msi-vectors=4,irq-pin=1",
+            ],
+            qtest, peer,
         )
 
     def test_sync_ignores_unsolicited_and_mismatched_id_responses(self):
@@ -7266,6 +7472,23 @@ class RemotePortTest(QemuSystemTest):
             ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
                         "msix-vectors=4,msix-bar=-2"],
             "msix-bar (-2) must be between 0 and 5",
+        )
+
+
+    def test_pci_msi_msix_requires_irq_channel(self):
+        """Enabling MSI or MSI-X must fail realize when RP_PCI_DEV_IRQ >= nr-devs."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-devs=1,nr-mm-bars=0,msi-vectors=1"],
+            "requires channel offset 1 >= nr-devs (1)",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-devs=1,nr-mm-bars=0,msix-vectors=1"],
+            "requires channel offset 1 >= nr-devs (1)",
         )
 
 
