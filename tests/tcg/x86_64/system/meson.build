@@ -67,6 +67,69 @@ tests += {
     'wrapper': [check_fred_test, '--expect', 'lkgs=1',
                 '--expect', 'test-lkgs: PASS', '--'],
   },
+  'test-fred-msrs.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'fred=1 vaddr_bits=57',
+                '--expect', 'test-fred-msrs: PASS', '--'],
+  },
+  'test-fred-delivery.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'test-fred-delivery: PASS', '--'],
+  },
+  'test-erets.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'test-erets: PASS', '--'],
+  },
+  'test-eretu.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'test-eretu: PASS', '--'],
+  },
+  'test-fred-syscall.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'test-fred-syscall: PASS', '--'],
+  },
+  'test-fred-sysret.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'test-fred-sysret: PASS', '--'],
+  },
+  'test-fred-far-xfer.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'test-fred-far-xfer: PASS', '--'],
+  },
+  'test-fred-swapgs.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'test-fred-swapgs: PASS', '--'],
+  },
+  'test-fred-nmi.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'test-fred-nmi: PASS', '--'],
+  },
+  'test-fred-rsm.c': {
+    'cflags': fred_cflags,
+    'qemu_args': ['-machine', 'pc,smm=off', '-no-reboot'] + fred_qemu_args,
+    'wrapper': [check_fred_test,
+                '--expect', 'test-fred-rsm (cpl0-compat): valid RSM ok',
+                '--forbid', 'UNEXPECTED',
+                '--expect-reset', 'RSM shutdown due to invalid FRED state',
+                '--'],
+  },
+  'test-fred-triple-fault.c': {
+    'cflags': fred_cflags,
+    'qemu_args': ['-no-reboot'] + fred_qemu_args,
+    'wrapper': [check_fred_test,
+                '--expect', 'test-fred-triple-fault: triggering',
+                '--expect-reset', 'Triple fault',
+                '--'],
+  },
 }
 
 tests += {
@@ -84,6 +147,79 @@ tests += {
     'qemu_args': ['-monitor', 'none', '-cpu', 'max,-lkgs'] + qemu_def_args,
     'wrapper': [check_fred_test, '--expect', 'lkgs=0',
                 '--expect', 'test-lkgs: PASS', '--'],
+  },
+}
+
+tests += {
+  'test-fred-msrs.c': {
+    'test_name': 'test-fred-msrs-la48',
+    'qemu_args': ['-monitor', 'none', '-cpu', 'max,-la57'] + qemu_def_args,
+    'wrapper': [check_fred_test, '--expect', 'fred=1 vaddr_bits=48',
+                '--expect', 'test-fred-msrs: PASS', '--'],
+  },
+}
+
+tests += {
+  'test-fred-msrs.c': {
+    'test_name': 'test-fred-msrs-disabled',
+    'qemu_args': ['-monitor', 'none', '-cpu', 'max,-fred'] + qemu_def_args,
+    'wrapper': [check_fred_test, '--expect', 'fred=0 vaddr_bits=57',
+                '--expect', 'test-fred-msrs: PASS', '--'],
+  },
+}
+
+tests += {
+  'test-fred-syscall.c': {
+    'test_name': 'test-fred-syscall-intel',
+    'qemu_args': ['-monitor', 'none', '-cpu', 'max,vendor=GenuineIntel'] + qemu_def_args,
+    'wrapper': [check_fred_test, '--expect', 'test-fred-syscall: PASS', '--'],
+  },
+}
+
+tests += {
+  'test-fred-sysret.c': {
+    'test_name': 'test-fred-sysret-intel',
+    'qemu_args': ['-monitor', 'none', '-cpu', 'max,vendor=GenuineIntel'] + qemu_def_args,
+    'wrapper': [check_fred_test, '--expect', 'test-fred-sysret: PASS', '--'],
+  },
+}
+
+tests += {
+  'test-fred-rsm.c': {
+    'exe_name': 'test-fred-rsm-lma0',
+    'cflags': fred_cflags + ['-DFRED_RSM_CASE=2'],
+    'qemu_args': ['-machine', 'pc,smm=off', '-no-reboot'] + fred_qemu_args,
+    'wrapper': [check_fred_test,
+                '--expect', 'test-fred-rsm (lma0): valid RSM ok',
+                '--forbid', 'UNEXPECTED',
+                '--expect-reset', 'RSM shutdown due to invalid FRED state',
+                '--'],
+  },
+}
+
+tests += {
+  'test-fred-rsm.c': {
+    'exe_name': 'test-fred-rsm-cpl1',
+    'cflags': fred_cflags + ['-DFRED_RSM_CASE=3'],
+    'qemu_args': ['-machine', 'pc,smm=off', '-no-reboot'] + fred_qemu_args,
+    'wrapper': [check_fred_test,
+                '--expect', 'test-fred-rsm (cpl1): valid RSM ok',
+                '--forbid', 'UNEXPECTED',
+                '--expect-reset', 'RSM shutdown due to invalid FRED state',
+                '--'],
+  },
+}
+
+tests += {
+  'test-fred-rsm.c': {
+    'exe_name': 'test-fred-rsm-cpl3-iopl',
+    'cflags': fred_cflags + ['-DFRED_RSM_CASE=4'],
+    'qemu_args': ['-machine', 'pc,smm=off', '-no-reboot'] + fred_qemu_args,
+    'wrapper': [check_fred_test,
+                '--expect', 'test-fred-rsm (cpl3-iopl): valid RSM ok',
+                '--forbid', 'UNEXPECTED',
+                '--expect-reset', 'RSM shutdown due to invalid FRED state',
+                '--'],
   },
 }
 
