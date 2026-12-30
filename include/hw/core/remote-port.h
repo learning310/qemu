@@ -17,6 +17,8 @@
 #include "chardev/char-fe.h"
 #include "qobject/qdict.h"
 #include "qemu/event_notifier.h"
+#include "qemu/queue.h"
+#include "qemu/timer.h"
 #include "hw/core/ptimer.h"
 
 #define TYPE_REMOTE_PORT_DEVICE "remote-port-device"
@@ -51,6 +53,14 @@ typedef struct RemotePortDeviceClass {
 
     void (*ops[RP_CMD_max + 1])(RemotePortDevice *obj, struct rp_pkt *pkt);
 
+    /**
+     * session_reset - optional callback invoked when the remote-port adaptor
+     * resets session state for a reconnecting peer (exit-on-disconnect=false).
+     *
+     * @obj - Remote port device to reset session state on
+     */
+    void (*session_reset)(RemotePortDevice *obj);
+
 } RemotePortDeviceClass;
 
 #define TYPE_REMOTE_PORT "remote-port"
@@ -63,30 +73,52 @@ typedef struct RemotePortRespSlot {
             bool valid;
 } RemotePortRespSlot;
 
+typedef struct RemotePortPendingSync {
+    RemotePort *rp;
+    QEMUTimer *timer;
+    uint32_t id;
+    uint32_t dev;
+    int64_t target_ns;
+    QTAILQ_ENTRY(RemotePortPendingSync) next;
+} RemotePortPendingSync;
+
 struct RemotePort {
     DeviceState parent;
 
     QemuThread thread;
+    bool thread_started;
     EventNotifier event_notifier;
     Chardev *chrdev;
     CharFrontend chr;
     bool do_sync;
     bool doing_sync;
+    bool hello_received;
     bool finalizing;
+    bool peer_disconnected;
+    bool exit_on_disconnect;
+    QEMUBH *disconnect_bh;
     /* To serialize writes to fd.  */
     QemuMutex write_mutex;
+    /* Remaining bytes from a partial non-blocking write in rp_try_write().  */
+    struct {
+        uint8_t buf[sizeof(struct rp_pkt_sync)];
+        size_t len;
+    } pending_tx;
 
     char *chrdev_id;
     struct rp_peer_state peer;
 
     struct {
         ptimer_state *ptimer;
-        ptimer_state *ptimer_resp;
-        bool resp_timer_enabled;
-        bool need_sync;
-        struct rp_pkt rsp;
+        bool in_flight;
+        bool aborted;
+        uint32_t id;
         uint64_t quantum;
     } sync;
+
+    QTAILQ_HEAD(, RemotePortPendingSync) pending_peer_syncs;
+    unsigned int pending_peer_sync_count;
+    unsigned int wait_depth;
 
     QemuMutex rsp_mutex;
     QemuCond progress_cond;
@@ -96,16 +128,12 @@ struct RemotePort {
         /* This array must be sized minimum 2 and always a power of 2.  */
         RemotePortDynPkt pkt[RX_QUEUE_SIZE];
         bool inuse[RX_QUEUE_SIZE];
-        QemuSemaphore sem;
+        QemuCond space_cond;
         unsigned int wpos;
         unsigned int rpos;
+        unsigned int in_flight;
+        uint64_t session_gen;
     } rx_queue;
-
-    /*
-     * rsp holds responses for the remote side.
-     * Used by the slave.
-     */
-    RemotePortDynPkt rsp;
 
     /*
      * rspqueue holds received responses from the remote side.
@@ -114,14 +142,14 @@ struct RemotePort {
      */
     RemotePortDynPkt rspqueue;
 
-    const char *prefix;
-    const char *remote_prefix;
+    char *prefix;
 
     uint32_t current_id;
     bool reset_done;
 
 #define REMOTE_PORT_MAX_DEVS 1024
 #define RP_MAX_OUTSTANDING_TRANSACTIONS 32
+#define RP_MAX_PENDING_PEER_SYNCS 64
     struct {
         RemotePortRespSlot rsp_queue[RP_MAX_OUTSTANDING_TRANSACTIONS];
     } dev_state[REMOTE_PORT_MAX_DEVS];
@@ -131,16 +159,23 @@ struct RemotePort {
 
 bool rp_register_dev(RemotePort *s, RemotePortDevice *dev, uint32_t chan,
                      Error **errp);
+void rp_unregister_dev(RemotePort *s, RemotePortDevice *dev, uint32_t chan);
 
 void rp_rsp_mutex_lock(RemotePort *s);
 void rp_rsp_mutex_unlock(RemotePort *s);
 
-RemotePortDynPkt rp_wait_resp(RemotePort *s);
+RemotePortDynPkt *rp_wait_resp(RemotePort *s);
 
+RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id);
+RemotePortRespSlot *rp_dev_timed_wait_slot(RemotePort *s,
+                                           RemotePortRespSlot *slot,
+                                           int timems);
+RemotePortRespSlot *rp_dev_wait_slot(RemotePort *s, RemotePortRespSlot *slot);
 RemotePortRespSlot *rp_dev_wait_resp(RemotePort *s, uint32_t dev, uint32_t id);
 RemotePortRespSlot *rp_dev_timed_wait_resp(RemotePort *s, uint32_t dev,
                                            uint32_t id, int timems);
 void rp_restart_sync_timer(RemotePort *s);
+bool rp_wait_hello(RemotePort *s);
 
 int64_t rp_normalized_vmclk(RemotePort *s);
 
@@ -155,7 +190,9 @@ uint32_t rp_new_id(RemotePort *s);
 static inline void rp_resp_slot_done(RemotePort *s,
                                      RemotePortRespSlot *rsp_slot)
 {
-    rp_dpkt_invalidate(&rsp_slot->rsp);
+    if (rp_dpkt_is_valid(&rsp_slot->rsp)) {
+        rp_dpkt_invalidate(&rsp_slot->rsp);
+    }
     rsp_slot->id = ~0;
     rsp_slot->used = false;
     rsp_slot->valid = false;
