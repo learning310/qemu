@@ -61,6 +61,12 @@ tests += {
     'wrapper': [check_fred_test, '--expect', 'wrmsrns=1',
                 '--expect', 'test-wrmsrns: PASS', '--'],
   },
+  'test-lkgs.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'lkgs=1',
+                '--expect', 'test-lkgs: PASS', '--'],
+  },
 }
 
 tests += {
@@ -69,6 +75,15 @@ tests += {
     'qemu_args': ['-monitor', 'none', '-cpu', 'max,-wrmsrns'] + qemu_def_args,
     'wrapper': [check_fred_test, '--expect', 'wrmsrns=0',
                 '--expect', 'test-wrmsrns: PASS', '--'],
+  },
+}
+
+tests += {
+  'test-lkgs.c': {
+    'test_name': 'test-lkgs-disabled',
+    'qemu_args': ['-monitor', 'none', '-cpu', 'max,-lkgs'] + qemu_def_args,
+    'wrapper': [check_fred_test, '--expect', 'lkgs=0',
+                '--expect', 'test-lkgs: PASS', '--'],
   },
 }
 

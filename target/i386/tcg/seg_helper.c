@@ -1493,6 +1493,82 @@ void HELPER(load_seg)(CPUX86State *env, int seg_reg, int selector)
     }
 }
 
+#ifdef TARGET_X86_64
+/* Load GS descriptor into cache, writing 32-bit base to IA32_KERNEL_GS_BASE */
+void HELPER(lkgs)(CPUX86State *env, int selector)
+{
+    uint32_t e1, e2;
+    int cpl, dpl, rpl;
+    SegmentCache *dt;
+    int index;
+    target_ulong ptr;
+
+    selector &= 0xffff;
+    if ((selector & 0xfffc) == 0) {
+        /*
+         * Null selector: mark GS unusable (clear limit and flags), update
+         * selector, leave GS.base unmodified, and zero IA32_KERNEL_GS_BASE.
+         */
+        env->segs[R_GS].selector = selector;
+        env->segs[R_GS].limit = 0;
+        env->segs[R_GS].flags = 0;
+        env->kernelgsbase = 0;
+        return;
+    }
+
+    if (selector & 0x4) {
+        dt = &env->ldt;
+    } else {
+        dt = &env->gdt;
+    }
+    index = selector & ~7;
+    if ((index + 7) > dt->limit) {
+        raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
+    }
+    ptr = dt->base + index;
+    e1 = cpu_ldl_kernel_ra(env, ptr, GETPC());
+    e2 = cpu_ldl_kernel_ra(env, ptr + 4, GETPC());
+
+    if (!(e2 & DESC_S_MASK)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
+    }
+    /* must be readable segment */
+    if ((e2 & (DESC_CS_MASK | DESC_R_MASK)) == DESC_CS_MASK) {
+        raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
+    }
+
+    cpl = env->hflags & HF_CPL_MASK;
+    rpl = selector & 3;
+    dpl = (e2 >> DESC_DPL_SHIFT) & 3;
+    if (!(e2 & DESC_CS_MASK) || !(e2 & DESC_C_MASK)) {
+        /* if not conforming code, test rights */
+        if (dpl < cpl || dpl < rpl) {
+            raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
+        }
+    }
+
+    if (!(e2 & DESC_P_MASK)) {
+        raise_exception_err_ra(env, EXCP0B_NOSEG, selector & 0xfffc, GETPC());
+    }
+
+    /* set the access bit if not already set */
+    if (!(e2 & DESC_A_MASK)) {
+        e2 |= DESC_A_MASK;
+        cpu_stl_kernel_ra(env, ptr + 4, e2, GETPC());
+    }
+
+    /*
+     * Update GS selector, limit, and flags like MOV to GS, but keep GS.base
+     * unmodified and load the zero-extended 32-bit descriptor base into
+     * IA32_KERNEL_GS_BASE.
+     */
+    env->segs[R_GS].selector = selector;
+    env->segs[R_GS].limit = get_seg_limit(e1, e2);
+    env->segs[R_GS].flags = e2;
+    env->kernelgsbase = (uint32_t)get_seg_base(e1, e2);
+}
+#endif
+
 /* protected mode jump */
 void HELPER(ljmp_protected)(CPUX86State *env, int new_cs, target_ulong new_eip,
                            target_ulong next_eip)

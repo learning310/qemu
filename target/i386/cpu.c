@@ -1005,9 +1005,15 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
 #endif
 #define TCG_7_0_EDX_FEATURES (CPUID_7_0_EDX_FSRM | CPUID_7_0_EDX_KERNEL_FEATURES)
 
+#ifdef TARGET_X86_64
+#define TCG_7_1_EAX_64_FEATURES CPUID_7_1_EAX_LKGS
+#else
+#define TCG_7_1_EAX_64_FEATURES 0
+#endif
+
 #define TCG_7_1_EAX_FEATURES (CPUID_7_1_EAX_FZRM | CPUID_7_1_EAX_FSRS | \
           CPUID_7_1_EAX_FSRC | CPUID_7_1_EAX_CMPCCXADD | \
-          CPUID_7_1_EAX_WRMSRNS)
+          CPUID_7_1_EAX_WRMSRNS | TCG_7_1_EAX_64_FEATURES)
 #define TCG_7_1_ECX_FEATURES 0
 #define TCG_7_1_EDX_FEATURES CPUID_7_1_EDX_APXF
 #define TCG_7_2_EDX_FEATURES 0
@@ -1998,6 +2004,10 @@ static FeatureDep feature_dependencies[] = {
     {
         .from = { FEAT_7_0_ECX,             CPUID_7_0_ECX_WAITPKG },
         .to = { FEAT_VMX_SECONDARY_CTLS,    VMX_SECONDARY_EXEC_ENABLE_USER_WAIT_PAUSE },
+    },
+    {
+        .from = { FEAT_8000_0001_EDX,       CPUID_EXT2_LM },
+        .to = { FEAT_7_1_EAX,               CPUID_7_1_EAX_LKGS },
     },
     {
         .from = { FEAT_8000_0001_EDX,       CPUID_EXT2_LM },
