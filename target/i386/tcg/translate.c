@@ -2916,6 +2916,18 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             gen_op_st_v(s, CODE64(s) + MO_32, s->T0, s->A0);
             break;
 
+        case 0xc6: /* wrmsrns */
+            if (!(s->cpuid_7_1_eax_features & CPUID_7_1_EAX_WRMSRNS) ||
+                (s->prefix & (PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ |
+                              PREFIX_LOCK | PREFIX_REX2 | PREFIX_EVEX))) {
+                goto illegal_op;
+            }
+            if (!check_cpl0(s)) {
+                break;
+            }
+            gen_WRMSR(s, decode);
+            break;
+
         case 0xc8: /* monitor */
             if (!(s->cpuid_ext_features & CPUID_EXT_MONITOR) || CPL(s) != 0) {
                 goto illegal_op;

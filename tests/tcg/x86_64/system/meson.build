@@ -55,6 +55,21 @@ tests += {
     'qemu_args': fred_qemu_args,
     'wrapper': [check_fred_test, '--expect', 'test-cr4: PASS', '--'],
   },
+  'test-wrmsrns.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'wrmsrns=1',
+                '--expect', 'test-wrmsrns: PASS', '--'],
+  },
+}
+
+tests += {
+  'test-wrmsrns.c': {
+    'test_name': 'test-wrmsrns-disabled',
+    'qemu_args': ['-monitor', 'none', '-cpu', 'max,-wrmsrns'] + qemu_def_args,
+    'wrapper': [check_fred_test, '--expect', 'wrmsrns=0',
+                '--expect', 'test-wrmsrns: PASS', '--'],
+  },
 }
 
 if 'qemu-system-x86_64' in emulators
