@@ -140,6 +140,11 @@ if have_system
     'test-smp-parse': [qom, meson.project_source_root() / 'hw/core/machine-smp.c'],
     'test-vmstate': [migration, io],
     'test-yank': ['socket-helpers.c', qom, io, chardev],
+    'test-remote-port-mm': [
+      qom, hwcore,
+      meson.project_source_root() / 'hw/core/remote-port-proto.c',
+      meson.project_source_root() / 'hw/core/remote-port-memory-master.c',
+    ],
     'test-ram-discard-manager': [
       'test-ram-discard-manager.c',
       'test-ram-discard-manager-stubs.c',

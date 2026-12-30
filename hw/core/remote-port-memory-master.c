@@ -42,11 +42,24 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
         struct rp_pkt_busaccess_ext_base pkt;
         uint8_t reserved[RP_MAX_ACCESS_SIZE];
     } pay;
-    uint8_t *data = rp_busaccess_tx_dataptr(peer, &pay.pkt);
+    uint8_t *data;
     struct rp_encode_busaccess_in in = {0};
     int i;
     int len;
     MemTxResult ret;
+
+    /*
+     * Wait for the peer's hello so peer->caps is finalized before computing
+     * the payload offset and encoding the busaccess header.
+     */
+    if (!rp_wait_hello(rp)) {
+        return MEMTX_ERROR;
+    }
+    if (qatomic_read(&rp->finalizing) || qatomic_read(&rp->peer_disconnected)) {
+        return MEMTX_ERROR;
+    }
+
+    data = rp_busaccess_tx_dataptr_ext(peer, &pay.pkt, def_attr);
 
     if (tr->rw) {
         assert(tr->size <= 8);
@@ -75,14 +88,42 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
         in.id, in.flags, in.dev, in.addr, in.size, in.attr);
 
     rp_rsp_mutex_lock(rp);
-    rp_write(rp, (void *) &pay, len);
+    rsp_slot = rp_dev_alloc_slot(rp, in.dev, in.id);
+    rp_rsp_mutex_unlock(rp);
+    if (!rsp_slot) {
+        return MEMTX_ERROR;
+    }
 
-    rsp_slot = rp_dev_wait_resp(rp, in.dev, in.id);
+    if (rp_write(rp, (void *) &pay, len) < 0) {
+        rp_rsp_mutex_lock(rp);
+        rp_resp_slot_done(rp, rsp_slot);
+        rp_rsp_mutex_unlock(rp);
+        return MEMTX_ERROR;
+    }
+
+    rp_rsp_mutex_lock(rp);
+    rsp_slot = rp_dev_wait_slot(rp, rsp_slot);
 
     rsp = &rsp_slot->rsp;
 
+    if (!rsp_slot->valid || !rp_dpkt_is_valid(rsp)) {
+        rp_resp_slot_done(rp, rsp_slot);
+        rp_rsp_mutex_unlock(rp);
+        return MEMTX_ERROR;
+    }
+
     /* We dont support out of order answers yet.  */
     assert(rsp->pkt->hdr.id == in.id);
+
+    if (rsp->pkt->hdr.cmd != in.cmd) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: Unexpected response cmd=%u (expected %u) id=%u\n",
+                      TYPE_REMOTE_PORT_MEMORY_MASTER,
+                      rsp->pkt->hdr.cmd, in.cmd, in.id);
+        rp_resp_slot_done(rp, rsp_slot);
+        rp_rsp_mutex_unlock(rp);
+        return MEMTX_ERROR;
+    }
 
     switch (rp_get_busaccess_response(rsp->pkt)) {
     case RP_RESP_OK:
@@ -97,14 +138,30 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
     }
 
     if (ret == MEMTX_OK && !tr->rw) {
-        data = rp_busaccess_rx_dataptr(peer, &rsp->pkt->busaccess_ext_base);
+        if (rsp->pkt->busaccess.len < tr->size) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: Short read response len=%u (expected %u)\n",
+                          TYPE_REMOTE_PORT_MEMORY_MASTER,
+                          rsp->pkt->busaccess.len, tr->size);
+            ret = MEMTX_ERROR;
+        } else {
+            data = rp_busaccess_rx_dataptr(peer, &rsp->pkt->busaccess_ext_base);
+            if (!data) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "%s: Invalid read response data_offset=%u len=%u\n",
+                              TYPE_REMOTE_PORT_MEMORY_MASTER,
+                              rsp->pkt->busaccess_ext_base.data_offset,
+                              rsp->pkt->busaccess.len);
+                ret = MEMTX_ERROR;
+            } else {
+                assert(tr->size <= 8);
+                tr->data.u64 = 0;
 
-        assert(tr->size <= 8);
-
-        for (i = 0; i < tr->size; i++) {
-            tr->data.u64 |= ((uint64_t) data[i]) << (i * 8);
+                for (i = 0; i < tr->size; i++) {
+                    tr->data.u64 |= ((uint64_t) data[i]) << (i * 8);
+                }
+            }
         }
-
     }
 
     trace_remote_port_memory_master_rx_busaccess(
@@ -166,6 +223,8 @@ static MemTxResult rp_mm_read(void *opaque, hwaddr addr, uint64_t *data,
 
     if (ret == MEMTX_OK) {
         *data = tr.data.u64;
+    } else {
+        *data = ~0ULL;
     }
 
     return ret;
@@ -206,6 +265,12 @@ static void rp_memory_master_realize(DeviceState *dev, Error **errp)
     RemotePortDevice *rpd = REMOTE_PORT_DEVICE(dev);
     int i;
 
+    if (s->ever_realized) {
+        error_setg(errp, "%s: device cannot be re-realized",
+                   TYPE_REMOTE_PORT_MEMORY_MASTER);
+        return;
+    }
+
     /* Sanity check max access size.  */
     if (s->max_access_size > RP_MAX_ACCESS_SIZE) {
         error_setg(errp, "%s: max-access-size %d too large! MAX is %d",
@@ -216,6 +281,12 @@ static void rp_memory_master_realize(DeviceState *dev, Error **errp)
 
     if (s->max_access_size < 4) {
         error_setg(errp, "%s: max-access-size %d too small! MIN is 4",
+                   TYPE_REMOTE_PORT_MEMORY_MASTER, s->max_access_size);
+        return;
+    }
+
+    if (!is_power_of_2(s->max_access_size)) {
+        error_setg(errp, "%s: max-access-size %u must be a power of 2",
                    TYPE_REMOTE_PORT_MEMORY_MASTER, s->max_access_size);
         return;
     }
@@ -231,8 +302,28 @@ static void rp_memory_master_realize(DeviceState *dev, Error **errp)
 
     s->peer = rp_get_peer(s->rp);
 
+    if (s->map_num > QDEV_MAX_MMIO) {
+        error_setg(errp, "%s: map-num (%" PRIu32 ") exceeds QDEV_MAX_MMIO (%d)",
+                   TYPE_REMOTE_PORT_MEMORY_MASTER, s->map_num, QDEV_MAX_MMIO);
+        rp_unregister_dev(s->rp, rpd, s->rp_dev);
+        return;
+    }
+
     /* Create a single static region if configuration says so.  */
     if (s->map_num) {
+        if (!s->map_size) {
+            error_setg(errp, "%s: map-size must be non-zero when map-num > 0",
+                       TYPE_REMOTE_PORT_MEMORY_MASTER);
+            rp_unregister_dev(s->rp, rpd, s->rp_dev);
+            return;
+        }
+        if (s->map_size > UINT64_MAX / s->map_num ||
+            s->map_offset > UINT64_MAX - (uint64_t)s->map_num * s->map_size) {
+            error_setg(errp, "%s: map-offset + map-num * map-size overflows",
+                       TYPE_REMOTE_PORT_MEMORY_MASTER);
+            rp_unregister_dev(s->rp, rpd, s->rp_dev);
+            return;
+        }
         /* Initialize rp_ops from template.  */
         s->rp_ops = g_malloc(sizeof *s->rp_ops);
         memcpy(s->rp_ops, &rp_ops_template, sizeof *s->rp_ops);
@@ -243,7 +334,7 @@ static void rp_memory_master_realize(DeviceState *dev, Error **errp)
         for (i = 0; i < s->map_num; ++i) {
             char *name = g_strdup_printf("rp-%d", i);
 
-            s->mmaps[i].offset = s->map_offset;
+            s->mmaps[i].offset = s->map_offset + (uint64_t)i * s->map_size;
             memory_region_init_io(&s->mmaps[i].iomem, OBJECT(dev), s->rp_ops,
                                   &s->mmaps[i], name, s->map_size);
             sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmaps[i].iomem);
@@ -251,11 +342,7 @@ static void rp_memory_master_realize(DeviceState *dev, Error **errp)
             g_free(name);
         }
     }
-}
-
-static void rp_prop_allow_set_link(const Object *obj, const char *name,
-                                   Object *val, Error **errp)
-{
+    s->ever_realized = true;
 }
 
 static void rp_memory_master_init(Object *obj)
@@ -263,7 +350,7 @@ static void rp_memory_master_init(Object *obj)
     RemotePortMemoryMaster *rpms = REMOTE_PORT_MEMORY_MASTER(obj);
     object_property_add_link(obj, "rp-adaptor0", "remote-port",
                              (Object **)&rpms->rp,
-                             rp_prop_allow_set_link,
+                             qdev_prop_allow_set_link_before_realize,
                              OBJ_PROP_LINK_STRONG);
 }
 
@@ -277,11 +364,40 @@ static Property rp_properties[] = {
                        max_access_size, RP_MAX_ACCESS_SIZE),
 };
 
+static void rp_memory_master_unrealize(DeviceState *dev)
+{
+    RemotePortMemoryMaster *s = REMOTE_PORT_MEMORY_MASTER(dev);
+    uint32_t i;
+
+    if (s->rp) {
+        rp_unregister_dev(s->rp, REMOTE_PORT_DEVICE(dev), s->rp_dev);
+    }
+    if (s->mmaps) {
+        for (i = 0; i < s->map_num; i++) {
+            if (s->mmaps[i].iomem.container) {
+                memory_region_del_subregion(s->mmaps[i].iomem.container,
+                                            &s->mmaps[i].iomem);
+            }
+        }
+    }
+}
+
+static void rp_memory_master_finalize(Object *obj)
+{
+    RemotePortMemoryMaster *s = REMOTE_PORT_MEMORY_MASTER(obj);
+
+    g_free(s->mmaps);
+    s->mmaps = NULL;
+    g_free(s->rp_ops);
+    s->rp_ops = NULL;
+}
+
 static void rp_memory_master_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     device_class_set_props_n(dc, rp_properties, ARRAY_SIZE(rp_properties));
     dc->realize = rp_memory_master_realize;
+    dc->unrealize = rp_memory_master_unrealize;
 }
 
 static const TypeInfo rp_info = {
@@ -289,6 +405,7 @@ static const TypeInfo rp_info = {
     .parent        = TYPE_DYNAMIC_SYS_BUS_DEVICE,
     .instance_size = sizeof(RemotePortMemoryMaster),
     .instance_init = rp_memory_master_init,
+    .instance_finalize = rp_memory_master_finalize,
     .class_init    = rp_memory_master_class_init,
     .interfaces    = (InterfaceInfo[]) {
         { TYPE_REMOTE_PORT_DEVICE },

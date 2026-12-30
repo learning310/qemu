@@ -34,6 +34,7 @@ struct RemotePortMemoryMaster {
 
     MemoryRegionOps *rp_ops;
     RemotePortMap *mmaps;
+    bool ever_realized;
 
     /* public */
     uint32_t map_num;
