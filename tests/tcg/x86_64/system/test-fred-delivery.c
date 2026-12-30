@@ -758,6 +758,95 @@ static void test_nested_and_df(void)
     check(cap.frame.edata == 0, "#DF edata == 0");
 }
 
+static volatile uint64_t watched_zero;
+
+static void test_pending_db_dropped(void)
+{
+    uint64_t dr7 = (1ULL << 1) |    /* G0 = 1 */
+                   (3ULL << 16) |   /* R/W0 = 11b (data read/write) */
+                   (2ULL << 18);    /* LEN0 = 10b (8 bytes) */
+    uint64_t div_rip = 0;
+
+    /*
+     * Intel FRED Spec Section 5.3: FRED event delivery drops any debug traps
+     * pending at the time the original event occurred. A `divq` reading a
+     * watched zero memory operand triggers both a data breakpoint (BP_CPU)
+     * and #DE; delivering #DE via FRED must drop the pending #DB rather than
+     * firing a spurious #DB at the first instruction of the FRED handler.
+     */
+    watched_zero = 0;
+    wrmsr(MSR_IA32_FRED_STKLVLS, 0);
+    set_fred_config(0, 0, 0);
+
+    asm volatile("mov %0, %%dr0" : : "r"((uint64_t)&watched_zero) : "memory");
+    asm volatile("mov %0, %%dr6" : : "r"(0ULL) : "memory");
+    asm volatile("mov %0, %%dr7" : : "r"(dr7) : "memory");
+
+    RUN_FRED_EVENT(
+        "xorl %%edx, %%edx\n"
+        "movq $1, %%rax\n"
+        "leaq 1f(%%rip), %%rcx\n"
+        "movq %%rcx, %0\n"
+        "1:\n"
+        "divq watched_zero(%%rip)\n",
+        : "=m"(div_rip)
+        :
+        : "rax", "rcx", "rdx", "rsi", "rdi",
+          "r8", "r9", "r10", "r11", "cc", "memory");
+
+    asm volatile("mov %0, %%dr7" : : "r"(0ULL) : "memory");
+    asm volatile("mov %0, %%dr6" : : "r"(0ULL) : "memory");
+
+    check(fred_ss_type(cap.frame.ss) == FRED_EVENT_HWEXC,
+          "Pending #DB dropped on #DE: type == HWEXC");
+    check(fred_ss_vector(cap.frame.ss) == 0,
+          "Pending #DB dropped on #DE: vector == 0 (#DE, not spurious #DB)");
+    check(cap.frame.rip == div_rip,
+          "Pending #DB dropped on #DE: saved RIP == divq");
+}
+
+
+static void test_inst_bp_survives_fred_delivery(void)
+{
+    /*
+     * Regression test for union type confusion in do_interrupt64_fred():
+     * env->cpu_breakpoint[i] and env->cpu_watchpoint[i] share a union.
+     * Clearing BP_WATCHPOINT_HIT through env->cpu_watchpoint[i] when DR0..DR3
+     * hold instruction breakpoints (DR7_TYPE_BP_INST) performs a 4-byte
+     * out-of-bounds read-modify-write at offset 32 past the 32-byte
+     * CPUBreakpoint allocation.
+     */
+    uint64_t dr7 = (1ULL << 1) | (1ULL << 3) | (1ULL << 5) | (1ULL << 7);
+    uint64_t dummy_base = (uint64_t)&watched_zero + 0x1000;
+
+    wrmsr(MSR_IA32_FRED_STKLVLS, 0);
+    set_fred_config(0, 0, 0);
+
+    for (int round = 0; round < 8; round++) {
+        asm volatile("mov %0, %%dr0" : : "r"(dummy_base + round * 16 + 0) : "memory");
+        asm volatile("mov %0, %%dr1" : : "r"(dummy_base + round * 16 + 4) : "memory");
+        asm volatile("mov %0, %%dr2" : : "r"(dummy_base + round * 16 + 8) : "memory");
+        asm volatile("mov %0, %%dr3" : : "r"(dummy_base + round * 16 + 12) : "memory");
+        asm volatile("mov %0, %%dr6" : : "r"(0ULL) : "memory");
+        asm volatile("mov %0, %%dr7" : : "r"(dr7) : "memory");
+
+        RUN_FRED_EVENT(
+            "int $0x80\n",
+            :
+            :
+            : "rax", "rcx", "rdx", "rsi", "rdi",
+              "r8", "r9", "r10", "r11", "cc", "memory");
+
+        /* Remove all 4 instruction breakpoints via QTAILQ_REMOVE */
+        asm volatile("mov %0, %%dr7" : : "r"(0ULL) : "memory");
+        asm volatile("mov %0, %%dr6" : : "r"(0ULL) : "memory");
+    }
+
+    check(fred_ss_type(cap.frame.ss) == FRED_EVENT_SWINT &&
+          fred_ss_vector(cap.frame.ss) == 0x80,
+          "Instruction breakpoints in DR0..DR3 survive FRED event delivery");
+}
+
 int main(void)
 {
     uint64_t orig_cr4;
@@ -779,6 +868,8 @@ int main(void)
     test_sti_shadow();
     test_ring3_entry();
     test_nested_and_df();
+    test_pending_db_dropped();
+    test_inst_bp_survives_fred_delivery();
 
     check(write_cr4_safe(orig_cr4 & ~CR4_FRED, &err) == -1,
           "Disable CR4.FRED");
