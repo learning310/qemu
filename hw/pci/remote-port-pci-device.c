@@ -3,7 +3,7 @@
  * QEMU Remote Port PCI Device
  *
  * Exposes a configurable PCI endpoint in QEMU whose BAR accesses (I/O and
- * MMIO), legacy INTx interrupts, and DMA bus-master transactions are
+ * MMIO), legacy INTx / MSI-X interrupts, and DMA bus-master transactions are
  * bridged over Remote Port to a SystemC/TLM-2.0 / Verilator RTL endpoint
  * (compatible with libsystemctlm-soc's remoteport_tlm_pci_ep).
  */
@@ -15,6 +15,7 @@
 #include "qemu/module.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/resettable.h"
+#include "hw/pci/msix.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_device.h"
 #include "migration/vmstate.h"
@@ -97,9 +98,39 @@ static void rp_pci_interrupt(RemotePortDevice *rpdev, struct rp_pkt *pkt)
 
     trace_rp_pci_interrupt(pkt->hdr.dev, line, pkt->interrupt.val);
 
-    if (pkt->hdr.dev == s->rp_dev + RP_PCI_DEV_IRQ &&
-        pci_intx(pci_dev) >= 0) {
-        pci_set_irq(pci_dev, level ? 1 : 0);
+    if (pkt->hdr.dev == s->rp_dev + RP_PCI_DEV_IRQ) {
+        if (msix_enabled(pci_dev)) {
+            if (!level && line < RP_PCI_MAX_MSIX_VECTORS) {
+                clear_bit(line, s->irq_levels);
+            }
+            if (line < s->msix_vectors) {
+                if (level) {
+                    trace_rp_pci_msix_notify(pkt->hdr.dev, line);
+                    msix_notify(pci_dev, line);
+                }
+            } else {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "%s: MSI-X vector %u out of range (max %u)\n",
+                              TYPE_REMOTE_PORT_PCI_DEVICE, line,
+                              s->msix_vectors);
+            }
+        } else if (pci_intx(pci_dev) >= 0) {
+            if (line < RP_PCI_MAX_MSIX_VECTORS) {
+                if (level) {
+                    set_bit(line, s->irq_levels);
+                } else {
+                    clear_bit(line, s->irq_levels);
+                }
+                pci_set_irq(pci_dev,
+                            !bitmap_empty(s->irq_levels,
+                                          RP_PCI_MAX_MSIX_VECTORS));
+            } else {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "%s: INTx line %u out of range (max %u)\n",
+                              TYPE_REMOTE_PORT_PCI_DEVICE, line,
+                              RP_PCI_MAX_MSIX_VECTORS);
+            }
+        }
     }
 
     if (qatomic_load_acquire(&s->rp->hello_received) &&
@@ -153,6 +184,20 @@ static void rp_pci_dma_write(RemotePortDevice *rpdev, struct rp_pkt *pkt)
                   DMA_DIRECTION_FROM_DEVICE);
 }
 
+static void rp_pci_write_config(PCIDevice *pci_dev, uint32_t addr,
+                                uint32_t val, int len)
+{
+    RemotePortPCIDevice *s = REMOTE_PORT_PCI_DEVICE(pci_dev);
+    bool was_msix = msix_enabled(pci_dev);
+
+    pci_default_write_config(pci_dev, addr, val, len);
+
+    if (was_msix && !msix_enabled(pci_dev) && pci_intx(pci_dev) >= 0) {
+        pci_set_irq(pci_dev,
+                    !bitmap_empty(s->irq_levels, RP_PCI_MAX_MSIX_VECTORS));
+    }
+}
+
 static void rp_pci_send_reset_wire(RemotePortPCIDevice *s, uint8_t val,
                                    int64_t ts)
 {
@@ -178,9 +223,11 @@ static void rp_pci_reset_hold(Object *obj, ResetType type)
 {
     RemotePortPCIDevice *s = REMOTE_PORT_PCI_DEVICE(obj);
 
+    bitmap_zero(s->irq_levels, RP_PCI_MAX_MSIX_VECTORS);
     if (pci_intx(PCI_DEVICE(s)) >= 0) {
         pci_set_irq(PCI_DEVICE(s), 0);
     }
+    msix_reset(PCI_DEVICE(s));
 
     if (s->boot_reset_done && s->rp && RP_PCI_DEV_MSG < s->nr_devs &&
         qatomic_load_acquire(&s->rp->hello_received) &&
@@ -223,6 +270,8 @@ static void rp_pci_realize(PCIDevice *pci_dev, Error **errp)
     RemotePortPCIDevice *s = REMOTE_PORT_PCI_DEVICE(pci_dev);
     RemotePortDevice *rpd = REMOTE_PORT_DEVICE(pci_dev);
     uint32_t total_bars;
+    uint8_t bar_used_mask = 0;
+    int msix_bar_nr = -1;
     int region_num = 0;
     uint32_t i;
 
@@ -291,14 +340,52 @@ static void rp_pci_realize(PCIDevice *pci_dev, Error **errp)
                        RP_PCI_DEV_BAR_BASE + i, s->nr_devs);
             return;
         }
+        bar_used_mask |= 1U << region_num;
+        if (!is_io && s->bar_64bit) {
+            bar_used_mask |= 1U << (region_num + 1);
+        }
         region_num += (!is_io && s->bar_64bit) ? 2 : 1;
     }
 
-    if (s->irq_pin > 0 && RP_PCI_DEV_IRQ >= s->nr_devs) {
+    if ((s->irq_pin > 0 || s->msix_vectors > 0) &&
+        RP_PCI_DEV_IRQ >= s->nr_devs) {
         error_setg(errp,
                    "%s: IRQ support requires channel offset %u >= nr-devs (%u)",
                    TYPE_REMOTE_PORT_PCI_DEVICE, RP_PCI_DEV_IRQ, s->nr_devs);
         return;
+    }
+
+    if (s->msix_vectors > 0) {
+        if (s->msix_vectors > RP_PCI_MAX_MSIX_VECTORS) {
+            error_setg(errp, "%s: msix-vectors (%u) must be between 0 and %u",
+                       TYPE_REMOTE_PORT_PCI_DEVICE, s->msix_vectors,
+                       RP_PCI_MAX_MSIX_VECTORS);
+            return;
+        }
+        if (s->msix_bar == -1) {
+            if (region_num >= RP_PCI_MAX_BARS) {
+                error_setg(errp,
+                           "%s: No free PCI BAR slot available for MSI-X",
+                           TYPE_REMOTE_PORT_PCI_DEVICE);
+                return;
+            }
+            msix_bar_nr = region_num;
+        } else {
+            if (s->msix_bar < 0 || s->msix_bar >= RP_PCI_MAX_BARS) {
+                error_setg(errp,
+                           "%s: msix-bar (%d) must be between 0 and %d",
+                           TYPE_REMOTE_PORT_PCI_DEVICE, s->msix_bar,
+                           RP_PCI_MAX_BARS - 1);
+                return;
+            }
+            if (bar_used_mask & (1U << s->msix_bar)) {
+                error_setg(errp,
+                           "%s: msix-bar (%d) collides with configured BARs",
+                           TYPE_REMOTE_PORT_PCI_DEVICE, s->msix_bar);
+                return;
+            }
+            msix_bar_nr = s->msix_bar;
+        }
     }
 
     for (i = 0; i < s->nr_devs; i++) {
@@ -366,8 +453,21 @@ static void rp_pci_realize(PCIDevice *pci_dev, Error **errp)
         region_num += (!is_io && s->bar_64bit) ? 2 : 1;
     }
 
+    if (s->msix_vectors > 0) {
+        if (msix_init_exclusive_bar(pci_dev, s->msix_vectors,
+                                    msix_bar_nr, errp) < 0) {
+            goto err_pcie;
+        }
+        for (i = 0; i < s->msix_vectors; i++) {
+            msix_vector_use(pci_dev, i);
+        }
+    }
     return;
 
+err_pcie:
+    if (pci_is_express(pci_dev) && pci_dev->exp.exp_cap) {
+        pcie_cap_exit(pci_dev);
+    }
 err_unregister:
     for (i = 0; i < s->nr_devs; i++) {
         rp_unregister_dev(s->rp, rpd, s->rp_dev + i);
@@ -380,6 +480,7 @@ static void rp_pci_exit(PCIDevice *pci_dev)
     RemotePortDevice *rpd = REMOTE_PORT_DEVICE(pci_dev);
     uint32_t i;
 
+    msix_uninit_exclusive_bar(pci_dev);
     if (pci_is_express(pci_dev) && pci_dev->exp.exp_cap) {
         pcie_cap_exit(pci_dev);
     }
@@ -423,6 +524,8 @@ static const Property rp_pci_properties[] = {
     DEFINE_PROP_UINT64("bar-size3", RemotePortPCIDevice, bar_size[3], 0),
     DEFINE_PROP_UINT64("bar-size4", RemotePortPCIDevice, bar_size[4], 0),
     DEFINE_PROP_UINT64("bar-size5", RemotePortPCIDevice, bar_size[5], 0),
+    DEFINE_PROP_UINT32("msix-vectors", RemotePortPCIDevice, msix_vectors, 0),
+    DEFINE_PROP_INT32("msix-bar", RemotePortPCIDevice, msix_bar, -1),
     DEFINE_PROP_BOOL("use-rp-requester-id", RemotePortPCIDevice,
                      use_rp_requester_id, false),
     DEFINE_PROP_UINT64("reset-hold-ns", RemotePortPCIDevice, reset_hold_ns, 100),
@@ -442,6 +545,7 @@ static void rp_pci_class_init(ObjectClass *klass, const void *data)
 
     pc->realize = rp_pci_realize;
     pc->exit = rp_pci_exit;
+    pc->config_write = rp_pci_write_config;
 
     rc->phases.hold = rp_pci_reset_hold;
     rc->phases.exit = rp_pci_reset_exit;

@@ -33,5 +33,6 @@ shpc_slot_command(const char *parent, int pci_slot, const char *child, const cha
 rp_pci_bar_read(uint32_t dev, uint64_t addr, unsigned size, uint64_t val, int ret) "dev=%"PRIu32" addr=0x%"PRIx64" size=%u val=0x%"PRIx64" ret=%d"
 rp_pci_bar_write(uint32_t dev, uint64_t addr, unsigned size, uint64_t val, int ret) "dev=%"PRIu32" addr=0x%"PRIx64" size=%u val=0x%"PRIx64" ret=%d"
 rp_pci_interrupt(uint32_t dev, uint32_t line, uint8_t val) "dev=%"PRIu32" line=%"PRIu32" val=%u"
+rp_pci_msix_notify(uint32_t dev, uint32_t vector) "dev=%"PRIu32" vector=%"PRIu32
 rp_pci_dma_rw(uint32_t dev, int dir, uint64_t addr, uint32_t len, int ret) "dev=%"PRIu32" dir=%d addr=0x%"PRIx64" len=%"PRIu32" ret=%d"
 rp_pci_reset_wire(uint32_t dev, uint8_t val) "dev=%"PRIu32" val=%u"

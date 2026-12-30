@@ -697,6 +697,213 @@ class RemotePortTest(QemuSystemTest):
             qtest, peer, machine="microvm",
         )
 
+    def test_pci_bar64_validation_reset_and_hotunplug(self):
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        # Realize validation for BARs, 64-bit BARs, nr-devs, and MSI-X bar
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "bar-size0=0x1001"],
+            "must be a non-zero power of 2",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-io-bars=4,nr-mm-bars=3"],
+            "Too many BARs",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "bar-64bit=on,nr-mm-bars=4,bar-size0=0x1000,"
+                        "bar-size1=0x1000,bar-size2=0x1000,bar-size3=0x1000"],
+            "exceeds available PCI BAR slots",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "bar-64bit=on,nr-mm-bars=1,"
+                        "bar-size0=0x8000000000000000"],
+            "is out of range for 64-bit BAR",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,nr-devs=0"],
+            "nr-devs (0) must be between 1 and 22",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,nr-devs=23"],
+            "nr-devs (23) must be between 1 and 22",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-devs=10,nr-mm-bars=1,bar-size0=0x1000"],
+            "requires channel offset 10 >= nr-devs (10)",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "bar-64bit=on,nr-io-bars=1,nr-mm-bars=1,"
+                        "bar-size0=0x100,bar-size1=0x1000,"
+                        "msix-vectors=4,msix-bar=2"],
+            "msix-bar (2) collides with configured BARs",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "bar-64bit=on,nr-mm-bars=3,bar-size0=0x1000,"
+                        "bar-size1=0x1000,bar-size2=0x1000,"
+                        "msix-vectors=4,msix-bar=-1"],
+            "No free PCI BAR slot available for MSI-X",
+        )
+
+        # 64-bit MMIO BAR + I/O BAR + auto MSI-X BAR + multi-device + reset
+        irq_stage = threading.Event()
+        irq_done = threading.Event()
+        reset_done = threading.Event()
+
+        def qtest(qt):
+            # Dev 0 at 00:04.0 (rp-chan0=0): BAR0=IO, BAR1/2=64-bit MMIO,
+            # BAR3=MSI-X
+            bar1_type = qt.pci_cfg_readl(0, 4, 0, 0x14)
+            self.assertEqual(bar1_type & 0x7, 0x4)  # 64-bit MMIO BAR
+            qt.pci_cfg_writel(0, 4, 0, 0x14, 0xe0000000)
+            qt.pci_cfg_writel(0, 4, 0, 0x18, 0x00000000)
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0002)  # MEMORY
+
+            # Dev 1 at 00:05.0 (rp-chan0=32): BAR0=32-bit MMIO
+            qt.pci_cfg_writel(0, 5, 0, 0x10, 0xe0100000)
+            qt.pci_cfg_writew(0, 5, 0, 0x04, 0x0002)
+
+            # Access both devices on their respective channels
+            self.assertEqual(qt.readl(0xe0000000), 0x11112222)
+            self.assertEqual(qt.readl(0xe0100000), 0x33334444)
+
+            irq_stage.set()
+            self.assertTrue(irq_done.wait(timeout=4))
+            # Check PCI status Interrupt Status bit (bit 3 of status @ 0x06)
+            # is set while line 1 is still high
+            status = qt.pci_cfg_readw(0, 4, 0, 0x06)
+            self.assertTrue(status & 0x0008, "Expected INTx status asserted")
+            reset_done.set()
+
+        def peer(conn):
+            # Dev 0 MMIO BAR (channel 0 + 10 + 1 = 11)
+            pkt = _recv_pkt(conn)
+            self.assertIsNotNone(pkt)
+            self.assertEqual((pkt[0], pkt[4]),
+                             (RP_CMD_READ, RP_PCI_DEV_BAR_BASE + 1))
+            ts, _, addr, alen, _, _, _, _ = _unpack_busaccess_ext(pkt[5])
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, pkt[2], RP_PKT_FLAGS_RESPONSE, pkt[4],
+                addr, alen, data=struct.pack("<I", 0x11112222), ts=ts,
+            ))
+
+            # Dev 1 MMIO BAR (channel 32 + 10 + 0 = 42)
+            pkt = _recv_pkt(conn)
+            self.assertIsNotNone(pkt)
+            self.assertEqual((pkt[0], pkt[4]),
+                             (RP_CMD_READ, 32 + RP_PCI_DEV_BAR_BASE))
+            ts, _, addr, alen, _, _, _, _ = _unpack_busaccess_ext(pkt[5])
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, pkt[2], RP_PKT_FLAGS_RESPONSE, pkt[4],
+                addr, alen, data=struct.pack("<I", 0x33334444), ts=ts,
+            ))
+
+            self.assertTrue(irq_stage.wait(timeout=4))
+            # Multi-line INTx aggregation: raise line 0 and line 1, lower line 0
+            for pid, line, val in ((650, 0, 1), (651, 1, 1), (652, 0, 0)):
+                conn.sendall(_pack_interrupt(pid, 0, RP_PCI_DEV_IRQ,
+                                             line=line, val=val))
+                rsp = _recv_pkt(conn)
+                self.assertIsNotNone(rsp)
+                self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, pid))
+            irq_done.set()
+            self.assertTrue(reset_done.wait(timeout=4))
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4,"
+                           "rp-chan0=0,bar-64bit=on,nr-io-bars=1,nr-mm-bars=1,"
+                           "bar-size0=0x100,bar-size1=0x1000,"
+                           "msix-vectors=4,msix-bar=-1,irq-pin=1",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x5,"
+                           "rp-chan0=32,nr-mm-bars=1,bar-size0=0x1000",
+            ],
+            qtest, peer,
+        )
+
+    def test_pci_msix_validation_and_notify(self):
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "msix-vectors=2049"],
+            "msix-vectors (2049) must be between 0 and 2048",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "nr-mm-bars=1,bar-size0=0x1000,"
+                        "msix-vectors=4,msix-bar=0"],
+            "msix-bar (0) collides with configured BARs",
+        )
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "msix-vectors=4,msix-bar=6"],
+            "msix-bar (6) must be between 0 and 5",
+        )
+
+        msix_enabled_ev = threading.Event()
+        msix_irq_done = threading.Event()
+        msix_disabled_ev = threading.Event()
+
+        def qtest(qt):
+            msix_cap = qt.pci_find_cap(0, 4, 0, PCI_CAP_ID_MSIX)
+            self.assertIsNotNone(msix_cap, "Expected MSI-X capability")
+            # Auto-allocated MSI-X BAR is BAR1 (offset 0x14)
+            qt.pci_cfg_writel(0, 4, 0, 0x10, 0xe0000000)
+            qt.pci_cfg_writel(0, 4, 0, 0x14, 0xe0010000)
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0006)  # MEMORY | MASTER
+            # Program MSI-X table entry 0 (addr=0xfee00000, data=0x50, unmasked)
+            qt.writel(0xe0010000, 0xfee00000)
+            qt.writel(0xe0010004, 0x00000000)
+            qt.writel(0xe0010008, 0x00000050)
+            qt.writel(0xe001000c, 0x00000000)
+            # Enable MSI-X (bit 15 of Message Control at msix_cap + 2)
+            ctrl = qt.pci_cfg_readw(0, 4, 0, msix_cap + 0x02)
+            qt.pci_cfg_writew(0, 4, 0, msix_cap + 0x02,
+                              (ctrl & ~0x4000) | 0x8000)
+            msix_enabled_ev.set()
+            self.assertTrue(msix_irq_done.wait(timeout=4))
+            # Disable MSI-X -> exercises INTx fallback path
+            qt.pci_cfg_writew(0, 4, 0, msix_cap + 0x02, ctrl & ~0x8000)
+            msix_disabled_ev.set()
+
+        def peer(conn):
+            self.assertTrue(msix_enabled_ev.wait(timeout=4))
+            # Valid MSI-X vector 0
+            conn.sendall(_pack_interrupt(601, 0, RP_PCI_DEV_IRQ, line=0, val=1))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, 601))
+            self.assertTrue(rsp[3] & RP_PKT_FLAGS_RESPONSE)
+
+            # Out-of-range MSI-X vector 99 -> logged, no crash, still replies
+            conn.sendall(_pack_interrupt(602, 0, RP_PCI_DEV_IRQ,
+                                         line=99, val=1))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            self.assertEqual((rsp[0], rsp[2]), (RP_CMD_INTERRUPT, 602))
+            self.assertTrue(rsp[3] & RP_PKT_FLAGS_RESPONSE)
+
+            msix_irq_done.set()
+            self.assertTrue(msix_disabled_ev.wait(timeout=4))
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4,"
+                           "nr-mm-bars=1,bar-size0=0x1000,"
+                           "msix-vectors=4,msix-bar=-1,irq-pin=1",
+            ],
+            qtest, peer,
+        )
+
     def test_sync_timestamp_preserved(self):
         self.require_device("remote-port")
 
@@ -4266,6 +4473,56 @@ class RemotePortTest(QemuSystemTest):
                 if os.path.exists(p):
                     os.unlink(p)
 
+    def test_pci_intx_out_of_range_line_ignored(self):
+        """Out-of-range INTx lines must not bypass irq_levels or clobber active INTx."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        done = threading.Event()
+        ready = threading.Event()
+        checked_first = threading.Event()
+        deasserted = threading.Event()
+
+        def qtest(qt):
+            self.assertTrue(ready.wait(timeout=4))
+            # Line 0 asserted -> PCI_STATUS_INTERRUPT (bit 3) must be set
+            self.assertTrue(qt.pci_cfg_readw(0, 4, 0, 0x06) & 0x0008)
+            checked_first.set()
+            self.assertTrue(deasserted.wait(timeout=4))
+            # Out-of-range line 2048 deassert must NOT clobber active line 0
+            self.assertTrue(qt.pci_cfg_readw(0, 4, 0, 0x06) & 0x0008)
+            done.set()
+
+        def recv_irq_rsp(conn, expected_id):
+            while True:
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                if pkt[0] == RP_CMD_INTERRUPT and pkt[4] == RP_PCI_DEV_MSG:
+                    continue
+                self.assertEqual((pkt[0], pkt[2]), (RP_CMD_INTERRUPT, expected_id))
+                return pkt
+
+        def peer(conn):
+            # Assert valid line 0 (non-posted so we know QEMU processed it)
+            conn.sendall(_pack_interrupt(801, 0, RP_PCI_DEV_IRQ, 0, 1))
+            recv_irq_rsp(conn, 801)
+            ready.set()
+            self.assertTrue(checked_first.wait(timeout=4))
+
+            # Send out-of-range line 2048 with val=0
+            conn.sendall(_pack_interrupt(802, 0, RP_PCI_DEV_IRQ, 2048, 0))
+            recv_irq_rsp(conn, 802)
+            deasserted.set()
+            self.assertTrue(done.wait(timeout=4))
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4,"
+                           "irq-pin=1",
+            ],
+            qtest, peer,
+        )
+
     def test_memory_slave_stream_width_coalesces_beats(self):
         """Streaming DMA (stream_width < len) must coalesce contiguous bytes per beat."""
         self.require_device("remote-port")
@@ -6997,6 +7254,18 @@ class RemotePortTest(QemuSystemTest):
             ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
                         "nr-devs=1,nr-mm-bars=0,irq-pin=1"],
             "requires channel offset 1 >= nr-devs (1)",
+        )
+
+
+    def test_pci_msix_bar_rejects_lt_minus_one(self):
+        """msix-bar values less than -1 must fail realize instead of auto-selecting."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+
+        self._assert_realize_error(
+            ["-device", "remote-port-pci-device,rp-adaptor0=rp0,"
+                        "msix-vectors=4,msix-bar=-2"],
+            "msix-bar (-2) must be between 0 and 5",
         )
 
 

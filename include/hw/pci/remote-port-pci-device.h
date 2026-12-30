@@ -7,7 +7,7 @@
  * protocol, matching Xilinx libsystemctlm-soc's remoteport_tlm_pci_ep
  * channel allocation:
  *   base + 0      : PCI Config Space
- *   base + 1      : Legacy IRQ (INTx)
+ *   base + 1      : Legacy IRQ (INTx) / MSI-X vectors (0..msix-vectors-1)
  *   base + 2      : Reserved for Messages
  *   base + 3      : DMA from EP towards host
  *   base + 10..15 : IO BARs followed by MMIO BARs (up to 6)
@@ -17,6 +17,7 @@
 #ifndef HW_PCI_REMOTE_PORT_PCI_DEVICE_H
 #define HW_PCI_REMOTE_PORT_PCI_DEVICE_H
 
+#include "qemu/bitmap.h"
 #include "hw/core/sysbus.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/remote-port.h"
@@ -26,6 +27,8 @@
 OBJECT_DECLARE_SIMPLE_TYPE(RemotePortPCIDevice, REMOTE_PORT_PCI_DEVICE)
 
 #define RP_PCI_MAX_BARS         6
+#define RP_PCI_MAX_MSIX_VECTORS (PCI_MSIX_FLAGS_QSIZE + 1)
+
 #define RP_PCI_DEV_CONFIG   0
 #define RP_PCI_DEV_IRQ      1
 #define RP_PCI_DEV_MSG      2
@@ -62,6 +65,10 @@ struct RemotePortPCIDevice {
     bool boot_reset_done;
     uint64_t reset_hold_ns;
     int64_t reset_assert_clk;
+
+    uint32_t msix_vectors;
+    int32_t msix_bar;
+    DECLARE_BITMAP(irq_levels, RP_PCI_MAX_MSIX_VECTORS);
 
     RemotePortMap bars[RP_PCI_MAX_BARS];
 };
