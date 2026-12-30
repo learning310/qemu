@@ -106,9 +106,6 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
         break;
     case 4:
         if (t0 & cr4_reserved_bits(env)) {
-            if (env->hflags & HF_GUEST_MASK) {
-                cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
-            }
             raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
         }
         if (((t0 ^ env->cr[4]) & CR4_LA57_MASK) &&
