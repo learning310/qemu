@@ -14,6 +14,7 @@
 #define REMOTE_PORT_MEMORY_SLAVE_H
 
 #include "hw/core/remote-port.h"
+#include "system/dma.h"
 
 #define TYPE_REMOTE_PORT_MEMORY_SLAVE "remote-port-memory-slave"
 #define REMOTE_PORT_MEMORY_SLAVE(obj) \
@@ -29,7 +30,10 @@ typedef struct RemotePortMemorySlave {
     struct rp_peer_state *peer;
     MemoryRegion *mr;
     AddressSpace as;
-    MemTxAttrs attr;
-    RemotePortDynPkt rsp;
 } RemotePortMemorySlave;
+
+MemTxResult rp_memory_slave_dma_rw(RemotePort *rp, struct rp_peer_state *peer,
+                                   AddressSpace *as, struct rp_pkt *pkt,
+                                   DMADirection dir, MemTxAttrs attrs,
+                                   const char *dev_name, bool force_decode_err);
 #endif
