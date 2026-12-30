@@ -35,6 +35,10 @@ foreach t: tcg_tests['multiarch-softmmu']['tests']
   endforeach
 endforeach
 
+fred_cflags = cflags + ['-mno-red-zone', '-mno-sse', '-mno-sse2']
+fred_qemu_args = ['-monitor', 'none', '-cpu', 'max'] + qemu_def_args
+check_fred_test = find_program('./check-fred-test.py')
+
 tests += {
   'patch-target.c': {
     'cflags': cflags,
@@ -45,7 +49,12 @@ tests += {
     },
     'wrapper': [prog_check_plugin_output,
                 find_program('./validate-patch.py')]
-  }
+  },
+  'test-cr4.c': {
+    'cflags': fred_cflags,
+    'qemu_args': fred_qemu_args,
+    'wrapper': [check_fred_test, '--expect', 'test-cr4: PASS', '--'],
+  },
 }
 
 if 'qemu-system-x86_64' in emulators
