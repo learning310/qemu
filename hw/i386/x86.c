@@ -36,6 +36,9 @@
 #include "hw/i386/topology.h"
 
 #include "hw/core/nmi.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/remote-port-memory-master.h"
+#include "hw/core/remote-port-gpio.h"
 #include "kvm/kvm_i386.h"
 
 
@@ -380,6 +383,66 @@ static void x86_machine_finalize(Object *obj)
     g_free(x86ms->oem_table_id);
 }
 
+void x86_remote_port_mm_plug(DeviceState *dev, Error **errp)
+{
+    RemotePortMemoryMaster *rpmm = REMOTE_PORT_MEMORY_MASTER(dev);
+    uint32_t i;
+
+    if (!rpmm->map_num) {
+        return;
+    }
+
+    if (!rpmm->map_size) {
+        error_setg(errp, "%s: map-size must be non-zero when map-num > 0",
+                   TYPE_REMOTE_PORT_MEMORY_MASTER);
+        return;
+    }
+
+    if (rpmm->map_size > UINT64_MAX / rpmm->map_num ||
+        rpmm->map_offset > UINT64_MAX - (hwaddr)rpmm->map_num * rpmm->map_size) {
+        error_setg(errp, "%s: map-offset + map-num * map-size overflows",
+                   TYPE_REMOTE_PORT_MEMORY_MASTER);
+        return;
+    }
+
+    for (i = 0; i < rpmm->map_num; i++) {
+        hwaddr addr = rpmm->map_offset + (hwaddr)i * rpmm->map_size;
+
+        rpmm->mmaps[i].offset = addr;
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), i, addr);
+    }
+}
+
+void x86_remote_port_gpio_plug(X86MachineState *x86ms, DeviceState *dev,
+                               Error **errp)
+{
+    RemotePortGPIO *rpg = REMOTE_PORT_GPIO(dev);
+    uint32_t max_gsi;
+    uint32_t i;
+
+    if (rpg->irq_base < 0) {
+        return;
+    }
+
+    if (!x86ms->gsi) {
+        error_setg(errp, "x86 machine GSI table not initialized");
+        return;
+    }
+
+    max_gsi = x86ms->ioapic2 ? (2 * IOAPIC_NUM_PINS) : IOAPIC_NUM_PINS;
+    if ((uint32_t)rpg->irq_base + rpg->num_gpios > max_gsi) {
+        error_setg(errp, "remote-port-gpio irq-base=%d num-gpios=%" PRIu32
+                   " exceeds max GSI %" PRIu32,
+                   rpg->irq_base, rpg->num_gpios, max_gsi);
+        return;
+    }
+
+    for (i = 0; i < rpg->num_gpios; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), i,
+                           x86ms->gsi[rpg->irq_base + i]);
+    }
+}
+
 static void x86_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -389,6 +452,8 @@ static void x86_machine_class_init(ObjectClass *oc, const void *data)
     mc->get_default_cpu_node_id = x86_get_default_cpu_node_id;
     mc->possible_cpu_arch_ids = x86_possible_cpu_arch_ids;
     mc->kvm_type = x86_kvm_type;
+    machine_class_allow_dynamic_sysbus_dev(mc, TYPE_REMOTE_PORT_MEMORY_MASTER);
+    machine_class_allow_dynamic_sysbus_dev(mc, TYPE_REMOTE_PORT_GPIO);
     nc->nmi_monitor_handler = x86_nmi;
 
     object_class_property_add(oc, X86_MACHINE_SMM, "OnOffAuto",

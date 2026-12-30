@@ -39,6 +39,7 @@ config PC
     imply VIRTIO_VGA
     imply NVDIMM
     imply FDC_ISA
+    imply REMOTE_PORT
     select I8259
     select I8254
     select PCKBD
@@ -122,6 +123,7 @@ config MICROVM
     bool
     default y
     depends on I386 && FDT
+    imply REMOTE_PORT
     select DEVICE_TREE
     select SERIAL_ISA # for serial_hds_isa_init()
     select ISA_BUS

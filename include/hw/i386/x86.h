@@ -152,4 +152,9 @@ DeviceState *ioapic_init_secondary(GSIState *gsi_state);
 /* pc_sysfw.c */
 void x86_firmware_configure(hwaddr gpa, void *ptr, int size);
 
+/* x86.c */
+void x86_remote_port_mm_plug(DeviceState *dev, Error **errp);
+void x86_remote_port_gpio_plug(X86MachineState *x86ms, DeviceState *dev,
+                               Error **errp);
+
 #endif
