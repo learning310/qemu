@@ -120,6 +120,37 @@ static inline bool is_efer_invalid_state (CPUX86State *env)
     return false;
 }
 
+#ifdef TARGET_X86_64
+static inline bool is_fred_invalid_state(CPUX86State *env)
+{
+    int cpl;
+
+    if (!(env->cr[4] & CR4_FRED_MASK)) {
+        return false;
+    }
+
+    if (!(env->efer & MSR_EFER_LMA) ||
+        !(env->cr[0] & CR0_PE_MASK) ||
+        !(env->cr[0] & CR0_PG_MASK) ||
+        !(env->cr[4] & CR4_PAE_MASK)) {
+        return true;
+    }
+
+    cpl = env->hflags & HF_CPL_MASK;
+    if (cpl == 1 || cpl == 2) {
+        return true;
+    }
+    if (cpl == 0 && !(env->hflags & HF_CS64_MASK)) {
+        return true;
+    }
+    if (cpl == 3 && (env->eflags & IOPL_MASK) != 0) {
+        return true;
+    }
+
+    return false;
+}
+#endif
+
 static inline bool virtual_gif_enabled(CPUX86State *env)
 {
     if (likely(env->hflags & HF_GUEST_MASK)) {
@@ -391,6 +422,11 @@ void HELPER(vmrun)(CPUX86State *env, int aflag, int next_eip_addend)
     if (is_efer_invalid_state(env)) {
         cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
     }
+#ifdef TARGET_X86_64
+    if (is_fred_invalid_state(env)) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+#endif
 
     switch (x86_ldub_phys(cs,
                       env->vm_vmcb + offsetof(struct vmcb, control.tlb_ctl))) {
