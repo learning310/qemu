@@ -412,8 +412,9 @@ int main(void)
           "Non-canonical FRED entry RIP on INT 0x80 sets #GP EXT=0");
 
     /*
-     * Intel FRED Spec Section 5.2.1: the 64-bit error code slot in the FRED
-     * stack frame preserves all 32 bits of the exception error code.
+     * Intel FRED Spec Rev 9.0 Section 5.2.1: the 64-bit error code slot in
+     * the FRED stack frame stores the error code in bits 15:0, with bits
+     * 63:16 cleared to zero.
      */
     captured_frame = (struct fred_frame_raw){ 0 };
     l2_exit_on_fred = true;
@@ -448,8 +449,8 @@ int main(void)
           "r8", "r9", "r10", "r11", "cc", "memory");
     l2_exit_on_fred = false;
     check(l2_vmcb.control.exit_code == SVM_EXIT_VMMCALL &&
-          captured_frame.err == 0x12345678ULL,
-          "FRED delivery preserves full 32-bit exception error code");
+          captured_frame.err == 0x5678ULL,
+          "FRED delivery masks exception error code to 16 bits");
 
     if (test_failures) {
         ml_printf("test-fred-svm: FAILED (%d)\n", test_failures);

@@ -1190,7 +1190,7 @@ static void do_interrupt64_fred(CPUX86State *env, int intno, int error_code,
             event_data = env->fred_event_data;
         }
         if (exception_has_error_code(intno)) {
-            pushed_err = (uint32_t)error_code;
+            pushed_err = (uint16_t)error_code;
         }
     }
 
