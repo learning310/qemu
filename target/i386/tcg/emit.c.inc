@@ -4326,23 +4326,41 @@ static void gen_STD(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_STI(DisasContext *s, X86DecodedInsn *decode)
 {
-    if (!(s->flags & HF_INHIBIT_IRQ_MASK)) {
-        TCGv eflags = tcg_temp_new();
-        TCGv_i32 if_flag = tcg_temp_new_i32();
-        TCGv_i32 hflags2 = tcg_temp_new_i32();
-        TCGv_i32 hflags2_sti = tcg_temp_new_i32();
+    TCGv eflags = tcg_temp_new();
+    TCGv_i32 if_flag = tcg_temp_new_i32();
+    TCGv_i32 hflags = tcg_temp_new_i32();
+    TCGv_i32 hflags_set = tcg_temp_new_i32();
+    TCGv_i32 hflags_clr = tcg_temp_new_i32();
+    TCGv_i32 hflags2 = tcg_temp_new_i32();
+    TCGv_i32 hflags2_set = tcg_temp_new_i32();
+    TCGv_i32 hflags2_clr = tcg_temp_new_i32();
 
-        tcg_gen_ld_tl(eflags, tcg_env, offsetof(CPUX86State, eflags));
-        tcg_gen_trunc_tl_i32(if_flag, eflags);
-        tcg_gen_andi_i32(if_flag, if_flag, IF_MASK);
-        tcg_gen_ld_i32(hflags2, tcg_env, offsetof(CPUX86State, hflags2));
-        tcg_gen_ori_i32(hflags2_sti, hflags2, HF2_STI_INHIBIT_MASK);
-        tcg_gen_movcond_i32(TCG_COND_EQ, hflags2, if_flag,
-                            tcg_constant_i32(0), hflags2_sti, hflags2);
-        tcg_gen_st_i32(hflags2, tcg_env, offsetof(CPUX86State, hflags2));
-    }
+    tcg_gen_ld_tl(eflags, tcg_env, offsetof(CPUX86State, eflags));
+    tcg_gen_trunc_tl_i32(if_flag, eflags);
+    tcg_gen_andi_i32(if_flag, if_flag, IF_MASK);
+
+    /*
+     * STI activates an interrupt shadow (and sets FRED's STI-blocking state)
+     * whenever RFLAGS.IF transitions from 0 to 1, even if STI itself executes
+     * inside a preceding MOV SS / POP SS shadow. Otherwise (IF was already 1),
+     * any prior interrupt shadow ends.
+     */
+    tcg_gen_ld_i32(hflags, tcg_env, offsetof(CPUX86State, hflags));
+    tcg_gen_ori_i32(hflags_set, hflags, HF_INHIBIT_IRQ_MASK);
+    tcg_gen_andi_i32(hflags_clr, hflags, ~HF_INHIBIT_IRQ_MASK);
+    tcg_gen_movcond_i32(TCG_COND_EQ, hflags, if_flag,
+                        tcg_constant_i32(0), hflags_set, hflags_clr);
+    tcg_gen_st_i32(hflags, tcg_env, offsetof(CPUX86State, hflags));
+
+    tcg_gen_ld_i32(hflags2, tcg_env, offsetof(CPUX86State, hflags2));
+    tcg_gen_ori_i32(hflags2_set, hflags2, HF2_STI_INHIBIT_MASK);
+    tcg_gen_andi_i32(hflags2_clr, hflags2, ~HF2_STI_INHIBIT_MASK);
+    tcg_gen_movcond_i32(TCG_COND_EQ, hflags2, if_flag,
+                        tcg_constant_i32(0), hflags2_set, hflags2_clr);
+    tcg_gen_st_i32(hflags2, tcg_env, offsetof(CPUX86State, hflags2));
+
     gen_set_eflags(s, IF_MASK);
-    s->base.is_jmp = DISAS_EOB_INHIBIT_IRQ;
+    s->base.is_jmp = DISAS_EOB_STI;
 }
 
 static void gen_VAESKEYGEN(DisasContext *s, X86DecodedInsn *decode)
