@@ -235,6 +235,7 @@ typedef enum X86Seg {
 #define HF2_IGNNE_SHIFT          7 /* Ignore CR0.NE=0 */
 #define HF2_VGIF_SHIFT           8 /* Can take VIRQ*/
 #define HF2_HYPERV_HLT_SHIFT     9 /* Hyper-V HV_X64_MSR_GUEST_IDLE */
+#define HF2_STI_INHIBIT_SHIFT   10 /* Interrupt blocking due to STI */
 
 #define HF2_GIF_MASK            (1 << HF2_GIF_SHIFT)
 #define HF2_HIF_MASK            (1 << HF2_HIF_SHIFT)
@@ -246,6 +247,7 @@ typedef enum X86Seg {
 #define HF2_IGNNE_MASK          (1 << HF2_IGNNE_SHIFT)
 #define HF2_VGIF_MASK           (1 << HF2_VGIF_SHIFT)
 #define HF2_HYPERV_HLT_MASK     (1 << HF2_HYPERV_HLT_SHIFT)
+#define HF2_STI_INHIBIT_MASK    (1 << HF2_STI_INHIBIT_SHIFT)
 
 #define CR0_PE_SHIFT 0
 #define CR0_MP_SHIFT 1
@@ -594,6 +596,33 @@ typedef enum X86Seg {
 #define MSR_IA32_FRED_CONFIG            0x000001d4       /* FRED Entrypoint and interrupt stack level */
 #define MSR_IA32_FRED_CONFIG_RESERVED_MASK \
     ((1ULL << 2) | (3ULL << 4) | (1ULL << 11))
+#define MSR_IA32_FRED_CONFIG_CSL_MASK           0x3ULL
+#define MSR_IA32_FRED_CONFIG_REDZONE_MASK       0x1c0ULL
+#define MSR_IA32_FRED_CONFIG_INT_STKLVL_SHIFT   9
+#define MSR_IA32_FRED_CONFIG_INT_STKLVL_MASK    (0x3ULL << 9)
+#define MSR_IA32_FRED_CONFIG_ENTRY_MASK         (~0xfffULL)
+
+/* FRED event types (Intel FRED Specification, Section 5.2.1) */
+#define FRED_EVENT_TYPE_EXTINT          0
+#define FRED_EVENT_TYPE_NMI             2
+#define FRED_EVENT_TYPE_HWEXC           3
+#define FRED_EVENT_TYPE_SWINT           4
+#define FRED_EVENT_TYPE_PRIV_SWEXC      5
+#define FRED_EVENT_TYPE_SWEXC           6
+#define FRED_EVENT_TYPE_OTHER           7
+
+/* FRED stack frame bit definitions */
+#define FRED_CS_SL_SHIFT                16
+#define FRED_CS_WFE                     (1ULL << 18)
+#define FRED_SS_STI                     (1ULL << 16)
+#define FRED_SS_SWEVENT                 (1ULL << 17)
+#define FRED_SS_NMI                     (1ULL << 18)
+#define FRED_SS_VECTOR_SHIFT            32
+#define FRED_SS_TYPE_SHIFT              48
+#define FRED_SS_ENCL                    (1ULL << 56)
+#define FRED_SS_L                       (1ULL << 57)
+#define FRED_SS_NESTED                  (1ULL << 58)
+#define FRED_SS_INSNLEN_SHIFT           60
 
 #define MSR_IA32_BNDCFGS                0x00000d90
 #define MSR_IA32_XSS                    0x00000da0
@@ -2213,6 +2242,10 @@ typedef struct CPUArchState {
 #endif
     int exception_is_int;
     target_ulong exception_next_eip;
+    uint8_t fred_event_type;
+    uint8_t fred_insn_len;
+    uint64_t fred_event_data;
+    bool in_fred_delivery;
     target_ulong dr[8]; /* debug registers; note dr4 and dr5 are unused */
     union {
         struct CPUBreakpoint *cpu_breakpoint[4];

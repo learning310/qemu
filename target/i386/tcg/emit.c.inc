@@ -2423,14 +2423,18 @@ static void gen_INT(DisasContext *s, X86DecodedInsn *decode)
 static void gen_INT1(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_update_cc_op(s);
-    gen_update_eip_next(s);
-    gen_helper_icebp(tcg_env);
+    gen_update_eip_cur(s);
+    gen_helper_icebp(tcg_env, cur_insn_len_i32(s));
     s->base.is_jmp = DISAS_NORETURN;
 }
 
 static void gen_INT3(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_interrupt(s, EXCP03_INT3);
+    gen_update_cc_op(s);
+    gen_update_eip_cur(s);
+    gen_helper_raise_swexc(tcg_env, tcg_constant_i32(EXCP03_INT3),
+                           cur_insn_len_i32(s));
+    s->base.is_jmp = DISAS_NORETURN;
 }
 
 static void gen_INTO(DisasContext *s, X86DecodedInsn *decode)
@@ -4322,6 +4326,21 @@ static void gen_STD(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_STI(DisasContext *s, X86DecodedInsn *decode)
 {
+    if (!(s->flags & HF_INHIBIT_IRQ_MASK)) {
+        TCGv eflags = tcg_temp_new();
+        TCGv_i32 if_flag = tcg_temp_new_i32();
+        TCGv_i32 hflags2 = tcg_temp_new_i32();
+        TCGv_i32 hflags2_sti = tcg_temp_new_i32();
+
+        tcg_gen_ld_tl(eflags, tcg_env, offsetof(CPUX86State, eflags));
+        tcg_gen_trunc_tl_i32(if_flag, eflags);
+        tcg_gen_andi_i32(if_flag, if_flag, IF_MASK);
+        tcg_gen_ld_i32(hflags2, tcg_env, offsetof(CPUX86State, hflags2));
+        tcg_gen_ori_i32(hflags2_sti, hflags2, HF2_STI_INHIBIT_MASK);
+        tcg_gen_movcond_i32(TCG_COND_EQ, hflags2, if_flag,
+                            tcg_constant_i32(0), hflags2_sti, hflags2);
+        tcg_gen_st_i32(hflags2, tcg_env, offsetof(CPUX86State, hflags2));
+    }
     gen_set_eflags(s, IF_MASK);
     s->base.is_jmp = DISAS_EOB_INHIBIT_IRQ;
 }

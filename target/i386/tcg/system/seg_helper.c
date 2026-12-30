@@ -153,6 +153,9 @@ void x86_cpu_leaving_halt(CPUState *cpu)
          * and runs in the same vCPU thread context, so #DB delivery does
          * not require BQL protection here.
          */
+        env->fred_event_type = FRED_EVENT_TYPE_HWEXC;
+        env->fred_insn_len = 0;
+        env->fred_event_data = DR6_BS;
         do_interrupt_all(x86_cpu, EXCP01_DB, 0, 0, env->eip, 0);
     }
 }
@@ -199,10 +202,16 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
         cpu_svm_check_intercept_param(env, SVM_EXIT_NMI, 0, 0);
         cpu_reset_interrupt(cs, CPU_INTERRUPT_NMI);
         env->hflags2 |= HF2_NMI_MASK;
+        env->fred_event_type = FRED_EVENT_TYPE_NMI;
+        env->fred_insn_len = 0;
+        env->fred_event_data = 0;
         do_interrupt_x86_hardirq(env, EXCP02_NMI, 1);
         break;
     case CPU_INTERRUPT_MCE:
         cpu_reset_interrupt(cs, CPU_INTERRUPT_MCE);
+        env->fred_event_type = FRED_EVENT_TYPE_HWEXC;
+        env->fred_insn_len = 0;
+        env->fred_event_data = 0;
         do_interrupt_x86_hardirq(env, EXCP12_MCHK, 0);
         break;
     case CPU_INTERRUPT_HARD:
@@ -211,6 +220,9 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
         intno = cpu_get_pic_interrupt(env);
         qemu_log_mask(CPU_LOG_INT,
                       "Servicing hardware INT=0x%02x\n", intno);
+        env->fred_event_type = FRED_EVENT_TYPE_EXTINT;
+        env->fred_insn_len = 0;
+        env->fred_event_data = 0;
         do_interrupt_x86_hardirq(env, intno, 1);
         break;
     case CPU_INTERRUPT_VIRQ:
@@ -219,6 +231,9 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
                              + offsetof(struct vmcb, control.int_vector));
         qemu_log_mask(CPU_LOG_INT,
                       "Servicing virtual hardware INT=0x%02x\n", intno);
+        env->fred_event_type = FRED_EVENT_TYPE_EXTINT;
+        env->fred_insn_len = 0;
+        env->fred_event_data = 0;
         do_interrupt_x86_hardirq(env, intno, 1);
         cpu_reset_interrupt(cs, CPU_INTERRUPT_VIRQ);
         env->int_ctl &= ~V_IRQ_MASK;

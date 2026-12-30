@@ -25,10 +25,14 @@
 G_NORETURN void HELPER(single_step)(CPUX86State *env)
 {
 #ifndef CONFIG_USER_ONLY
-    check_hw_breakpoints(env, true);
+    uint32_t matched = 0;
+
+    check_hw_breakpoints(env, true, &matched);
     env->dr[6] |= DR6_BS;
-#endif
+    raise_db_exception(env, matched | DR6_BS, 0);
+#else
     raise_exception(env, EXCP01_DB);
+#endif
 }
 
 void HELPER(rechecking_single_step)(CPUX86State *env)

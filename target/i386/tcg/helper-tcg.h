@@ -69,6 +69,9 @@ G_NORETURN void raise_exception_err(CPUX86State *env, int exception_index,
 G_NORETURN void raise_exception_err_ra(CPUX86State *env, int exception_index,
                                        int error_code, uintptr_t retaddr);
 G_NORETURN void raise_interrupt(CPUX86State *nenv, int intno, int next_eip_addend);
+G_NORETURN void raise_swexc(CPUX86State *env, int intno, int next_eip_addend);
+G_NORETURN void raise_db_exception(CPUX86State *env, uint64_t event_data,
+                                   uintptr_t retaddr);
 G_NORETURN void handle_unaligned_access(CPUX86State *env, vaddr vaddr,
                                         MMUAccessType access_type,
                                         uintptr_t retaddr);
@@ -115,7 +118,8 @@ int exception_has_error_code(int intno);
 void do_smm_enter(X86CPU *cpu);
 
 /* system/bpt_helper.c */
-bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update);
+bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update,
+                          uint32_t *matched_out);
 
 /*
  * Do the tasks usually performed by gen_eob().  Callers of this function
@@ -125,6 +129,7 @@ static inline void do_end_instruction(CPUX86State *env)
 {
     /* needed if sti is just before */
     env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+    env->hflags2 &= ~HF2_STI_INHIBIT_MASK;
     env->eflags &= ~HF_RF_MASK;
 }
 #endif /* I386_HELPER_TCG_H */
