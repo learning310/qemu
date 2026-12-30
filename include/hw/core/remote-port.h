@@ -171,9 +171,6 @@ RemotePortRespSlot *rp_dev_timed_wait_slot(RemotePort *s,
                                            RemotePortRespSlot *slot,
                                            int timems);
 RemotePortRespSlot *rp_dev_wait_slot(RemotePort *s, RemotePortRespSlot *slot);
-RemotePortRespSlot *rp_dev_wait_resp(RemotePort *s, uint32_t dev, uint32_t id);
-RemotePortRespSlot *rp_dev_timed_wait_resp(RemotePort *s, uint32_t dev,
-                                           uint32_t id, int timems);
 void rp_restart_sync_timer(RemotePort *s);
 bool rp_wait_hello(RemotePort *s);
 

@@ -12,13 +12,21 @@
 #include "hw/core/sysbus.h"
 #include "hw/core/remote-port-proto.h"
 #include "hw/core/remote-port.h"
+#include "hw/core/irq.h"
 #include "hw/core/remote-port-memory-master.h"
+#include "hw/core/remote-port-gpio.h"
 
 static uint8_t tx_buf[256];
 static size_t tx_len;
 static RemotePortRespSlot *active_slot;
 static struct rp_peer_state *active_peer;
 static bool corrupt_read_rsp_data_offset;
+static unsigned int tx_calls;
+static bool gpio_drop_sync_resp;
+static void (*wait_slot_hook)(RemotePort *s, RemotePortRespSlot *slot);
+static void (*wait_hello_hook)(RemotePort *s);
+static void (*new_id_hook)(RemotePort *s);
+static void (*rp_write_hook)(RemotePort *s, const void *buf, size_t count);
 
 void memory_region_init_io(MemoryRegion *mr,
                            Object *owner,
@@ -46,6 +54,11 @@ void sysbus_init_mmio(SysBusDevice *dev, MemoryRegion *memory)
     dev->mmio[dev->num_mmio].addr = (hwaddr)-1;
     dev->mmio[dev->num_mmio].memory = memory;
     dev->num_mmio++;
+}
+
+void sysbus_init_irq(SysBusDevice *dev, qemu_irq *p)
+{
+    qdev_init_gpio_out_named(DEVICE(dev), p, SYSBUS_DEVICE_GPIO_IRQ, 1);
 }
 
 bool rp_register_dev(RemotePort *s, RemotePortDevice *dev, uint32_t chan,
@@ -76,7 +89,15 @@ void rp_rsp_mutex_unlock(RemotePort *s)
 
 RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id)
 {
-    RemotePortRespSlot *slot = &s->dev_state[dev].rsp_queue[0];
+    RemotePortRespSlot *slot = NULL;
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(s->dev_state[dev].rsp_queue); i++) {
+        if (!s->dev_state[dev].rsp_queue[i].used) {
+            slot = &s->dev_state[dev].rsp_queue[i];
+            break;
+        }
+    }
+    g_assert_nonnull(slot);
 
     rp_dpkt_alloc(&slot->rsp, sizeof(slot->rsp.pkt->busaccess_ext_base) + 64);
     slot->id = id;
@@ -88,6 +109,11 @@ RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id)
 
 RemotePortRespSlot *rp_dev_wait_slot(RemotePort *s, RemotePortRespSlot *slot)
 {
+    if (wait_slot_hook) {
+        void (*hook)(RemotePort *s, RemotePortRespSlot *slot) = wait_slot_hook;
+        wait_slot_hook = NULL;
+        hook(s, slot);
+    }
     return slot;
 }
 
@@ -97,6 +123,11 @@ void rp_restart_sync_timer(RemotePort *s)
 
 bool rp_wait_hello(RemotePort *s)
 {
+    if (wait_hello_hook) {
+        void (*hook)(RemotePort *s) = wait_hello_hook;
+        wait_hello_hook = NULL;
+        hook(s);
+    }
     return true;
 }
 
@@ -116,14 +147,24 @@ struct rp_peer_state *rp_get_peer(RemotePort *s)
 
 uint32_t rp_new_id(RemotePort *s)
 {
+    if (new_id_hook) {
+        void (*hook)(RemotePort *s) = new_id_hook;
+        new_id_hook = NULL;
+        hook(s);
+    }
     return ++s->current_id;
 }
 
 ssize_t rp_write(RemotePort *s, const void *buf, size_t count)
 {
+    if (rp_write_hook) {
+        rp_write_hook(s, buf, count);
+    }
+
     g_assert_cmpuint(count, <=, sizeof(tx_buf));
     memcpy(tx_buf, buf, count);
     tx_len = count;
+    tx_calls++;
 
     if (active_slot) {
         struct rp_pkt req;
@@ -133,6 +174,22 @@ ssize_t rp_write(RemotePort *s, const void *buf, size_t count)
         memcpy(&req, buf, MIN(count, sizeof(req)));
         rp_decode_hdr(&req);
         rp_decode_payload(&req);
+
+        if (req.hdr.cmd == RP_CMD_interrupt) {
+            if (!gpio_drop_sync_resp) {
+                rp_encode_interrupt_f(req.hdr.id, req.hdr.dev,
+                                      &active_slot->rsp.pkt->interrupt,
+                                      req.interrupt.timestamp,
+                                      req.interrupt.line,
+                                      req.interrupt.vector,
+                                      req.interrupt.val,
+                                      RP_PKT_FLAGS_response);
+                rp_decode_hdr(active_slot->rsp.pkt);
+                rp_decode_payload(active_slot->rsp.pkt);
+                active_slot->valid = true;
+            }
+            return count;
+        }
 
         in.cmd = req.hdr.cmd;
         in.id = req.hdr.id;
@@ -421,6 +478,565 @@ static void test_cmd_to_string_out_of_range(void)
     g_assert_cmpstr(rp_cmd_to_string((enum rp_cmd)-1), ==, "unknown");
 }
 
+static void gpio_sink_handler(void *opaque, int n, int level)
+{
+    int *sink_level = opaque;
+    *sink_level = level;
+}
+
+static void test_gpio_unrealize_deasserts_outputs(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    Object *gpio_obj = object_new(TYPE_REMOTE_PORT_GPIO);
+    RemotePortDeviceClass *rpdc = REMOTE_PORT_DEVICE_GET_CLASS(gpio_obj);
+    int sink_level = 0;
+    qemu_irq sink_irq = qemu_allocate_irq(gpio_sink_handler, &sink_level, 0);
+    struct rp_pkt pkt = {0};
+
+    object_property_add_child(object_get_root(), "rp-gpio-test", rp_obj);
+    object_property_set_link(gpio_obj, "rp-adaptor0", rp_obj, &error_abort);
+    object_property_set_uint(gpio_obj, "rp-chan0", 1, &error_abort);
+    object_property_set_uint(gpio_obj, "num-gpios", 4, &error_abort);
+
+    object_property_add_child(object_get_root(), "gpio-sink-irq",
+                              OBJECT(sink_irq));
+    DEVICE_GET_CLASS(gpio_obj)->realize(DEVICE(gpio_obj), &error_abort);
+    qdev_connect_gpio_out(DEVICE(gpio_obj), 0, sink_irq);
+
+    /* Peer drives output line 0 high. */
+    pkt.hdr.cmd = RP_CMD_interrupt;
+    pkt.hdr.id = 1;
+    pkt.hdr.dev = 1;
+    pkt.hdr.flags = RP_PKT_FLAGS_posted;
+    pkt.interrupt.line = 0;
+    pkt.interrupt.val = 1;
+    rpdc->ops[RP_CMD_interrupt](REMOTE_PORT_DEVICE(gpio_obj), &pkt);
+    g_assert_cmpint(sink_level, ==, 1);
+
+    /* Unrealizing must deassert output lines so downstream IRQs do not stick. */
+    DEVICE_GET_CLASS(gpio_obj)->unrealize(DEVICE(gpio_obj));
+    g_assert_cmpint(sink_level, ==, 0);
+
+    qdev_connect_gpio_out(DEVICE(gpio_obj), 0, NULL);
+    object_unref(gpio_obj);
+    object_unparent(OBJECT(sink_irq));
+    qemu_free_irq(sink_irq);
+    object_unparent(rp_obj);
+    object_unref(rp_obj);
+}
+
+static void test_gpio_sync_failed_resp_does_not_cache(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    Object *gpio_obj = object_new(TYPE_REMOTE_PORT_GPIO);
+
+    active_peer = NULL;
+    active_slot = NULL;
+    tx_calls = 0;
+    gpio_drop_sync_resp = true;
+
+    qatomic_store_release(&rp->reset_done, true);
+    qatomic_store_release(&rp->hello_received, true);
+    rp->peer.caps.wire_posted_updates = true;
+
+    object_property_add_child(object_get_root(), "rp-gpio-sync-test", rp_obj);
+    object_property_set_link(gpio_obj, "rp-adaptor0", rp_obj, &error_abort);
+    object_property_set_uint(gpio_obj, "rp-chan0", 2, &error_abort);
+    object_property_set_uint(gpio_obj, "num-gpios", 4, &error_abort);
+    object_property_set_bool(gpio_obj, "posted-updates", false, &error_abort);
+
+    DEVICE_GET_CLASS(gpio_obj)->realize(DEVICE(gpio_obj), &error_abort);
+
+    /* First synchronous update gets an invalid/dropped response. */
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+    g_assert_cmpuint(tx_calls, ==, 1);
+
+    /* Retrying the same level must NOT be suppressed by a stale cache entry. */
+    gpio_drop_sync_resp = false;
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+    g_assert_cmpuint(tx_calls, ==, 2);
+
+    /* Once a valid response is received, identical level hits the cache. */
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+    g_assert_cmpuint(tx_calls, ==, 2);
+
+    DEVICE_GET_CLASS(gpio_obj)->unrealize(DEVICE(gpio_obj));
+    rp_dpkt_free(&rp->dev_state[2].rsp_queue[0].rsp);
+    active_slot = NULL;
+    object_unref(gpio_obj);
+    object_unparent(rp_obj);
+    object_unref(rp_obj);
+}
+
+static Object *reentrant_gpio_obj;
+
+static void gpio_reentrant_set_low_hook(RemotePort *s, RemotePortRespSlot *slot)
+{
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(reentrant_gpio_obj), 0), 0);
+}
+
+static void gpio_session_reset_hook(RemotePort *s, RemotePortRespSlot *slot)
+{
+    RemotePortDeviceClass *rpdc =
+        REMOTE_PORT_DEVICE_GET_CLASS(reentrant_gpio_obj);
+    rpdc->session_reset(REMOTE_PORT_DEVICE(reentrant_gpio_obj));
+}
+
+static void test_gpio_sync_reentrant_and_reset_do_not_overwrite_cache(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    Object *gpio_obj = object_new(TYPE_REMOTE_PORT_GPIO);
+
+    active_peer = NULL;
+    active_slot = NULL;
+    tx_calls = 0;
+    gpio_drop_sync_resp = false;
+    wait_slot_hook = NULL;
+    reentrant_gpio_obj = gpio_obj;
+
+    qatomic_store_release(&rp->reset_done, true);
+    qatomic_store_release(&rp->hello_received, true);
+    rp->peer.caps.wire_posted_updates = true;
+
+    object_property_add_child(object_get_root(), "rp-gpio-reent-test", rp_obj);
+    object_property_set_link(gpio_obj, "rp-adaptor0", rp_obj, &error_abort);
+    object_property_set_uint(gpio_obj, "rp-chan0", 3, &error_abort);
+    object_property_set_uint(gpio_obj, "num-gpios", 4, &error_abort);
+    object_property_set_bool(gpio_obj, "posted-updates", false, &error_abort);
+
+    DEVICE_GET_CLASS(gpio_obj)->realize(DEVICE(gpio_obj), &error_abort);
+
+    /*
+     * Case 1: While outer call waits for ACK of level=1, a re-entrant call
+     * transitions the same line to level=0 and updates cache[0] = 0.
+     * When outer call finishes, it must NOT overwrite cache[0] with stale 1.
+     */
+    wait_slot_hook = gpio_reentrant_set_low_hook;
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+    g_assert_cmpuint(tx_calls, ==, 2);
+
+    /* Driving line 0 back to 1 must NOT be suppressed by a stale cache entry. */
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+    g_assert_cmpuint(tx_calls, ==, 3);
+
+    /*
+     * Case 2: Session reset occurs while outer call waits for ACK of level=0.
+     * Outer call must NOT repopulate cache[0] = 0 after reset invalidated it.
+     */
+    wait_slot_hook = gpio_session_reset_hook;
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 0);
+    g_assert_cmpuint(tx_calls, ==, 4);
+
+    /* Driving line 0 to 0 in the new session must NOT be suppressed. */
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 0);
+    g_assert_cmpuint(tx_calls, ==, 5);
+
+    DEVICE_GET_CLASS(gpio_obj)->unrealize(DEVICE(gpio_obj));
+    for (unsigned int i = 0; i < ARRAY_SIZE(rp->dev_state[3].rsp_queue); i++) {
+        rp_dpkt_free(&rp->dev_state[3].rsp_queue[i].rsp);
+    }
+    active_slot = NULL;
+    reentrant_gpio_obj = NULL;
+    object_unref(gpio_obj);
+    object_unparent(rp_obj);
+    object_unref(rp_obj);
+}
+
+static void gpio_wait_hello_disconnect_hook(RemotePort *s)
+{
+    qatomic_store_release(&s->peer_disconnected, true);
+}
+
+static void gpio_wait_hello_reentrant_set1_hook(RemotePort *s)
+{
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(reentrant_gpio_obj), 0), 1);
+}
+
+static void test_gpio_recheck_state_after_wait_hello(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    Object *gpio_obj = object_new(TYPE_REMOTE_PORT_GPIO);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+
+    object_property_add_child(object_get_root(), "rp-gpio-hello-toctou", rp_obj);
+    qatomic_store_release(&rp->reset_done, true);
+    qatomic_store_release(&rp->hello_received, true);
+    rp->peer.caps.wire_posted_updates = true;
+    active_peer = NULL;
+    active_slot = NULL;
+    gpio_drop_sync_resp = false;
+    wait_slot_hook = NULL;
+    wait_hello_hook = NULL;
+    tx_calls = 0;
+
+    object_property_set_link(gpio_obj, "rp-adaptor0", rp_obj, &error_abort);
+    object_property_set_uint(gpio_obj, "rp-chan0", 4, &error_abort);
+    object_property_set_uint(gpio_obj, "num-gpios", 2, &error_abort);
+    object_property_set_bool(gpio_obj, "posted-updates", true, &error_abort);
+    DEVICE_GET_CLASS(gpio_obj)->realize(DEVICE(gpio_obj), &error_abort);
+    reentrant_gpio_obj = gpio_obj;
+
+    /*
+     * Case 1: peer_disconnected becomes true while waiting in rp_wait_hello().
+     * rp_gpio_handler() must re-check state and NOT call rp_write().
+     */
+    wait_hello_hook = gpio_wait_hello_disconnect_hook;
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+    g_assert_cmpuint(tx_calls, ==, 0);
+
+    /*
+     * Case 2: Re-entrant update sets line 0 = 1 while outer call waits in
+     * rp_wait_hello(). Outer call must re-check cache and NOT send a duplicate.
+     */
+    qatomic_store_release(&rp->peer_disconnected, false);
+    wait_hello_hook = gpio_wait_hello_reentrant_set1_hook;
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+    g_assert_cmpuint(tx_calls, ==, 1);
+
+    DEVICE_GET_CLASS(gpio_obj)->unrealize(DEVICE(gpio_obj));
+    reentrant_gpio_obj = NULL;
+    object_unref(gpio_obj);
+    object_unparent(rp_obj);
+    object_unref(rp_obj);
+}
+
+typedef struct GpioConcurrentState {
+    Object *gpio_obj;
+    QemuMutex lock;
+    QemuCond cond;
+    bool t1_in_write;
+    bool t2_wrote;
+    int last_wire_val;
+    int wire_count;
+} GpioConcurrentState;
+
+static GpioConcurrentState *gpio_conc_state;
+
+static void gpio_concurrent_write_hook(RemotePort *s, const void *buf,
+                                       size_t count)
+{
+    GpioConcurrentState *st = gpio_conc_state;
+    struct rp_pkt req;
+
+    if (!st) {
+        return;
+    }
+
+    memcpy(&req, buf, MIN(count, sizeof(req)));
+    rp_decode_hdr(&req);
+    rp_decode_payload(&req);
+    if (req.hdr.cmd != RP_CMD_interrupt) {
+        return;
+    }
+
+    qemu_mutex_lock(&st->lock);
+    if (req.interrupt.val == 1 && !st->t1_in_write) {
+        st->t1_in_write = true;
+        qemu_cond_broadcast(&st->cond);
+        /*
+         * Wait briefly to let thread 2 overtake rp_write() if rp_gpio_handler()
+         * does not serialize cache_gen updates with rp_write().
+         */
+        int64_t deadline = g_get_monotonic_time() + 50 * G_TIME_SPAN_MILLISECOND;
+        while (!st->t2_wrote) {
+            int64_t now = g_get_monotonic_time();
+            if (now >= deadline) {
+                break;
+            }
+            qemu_cond_timedwait(&st->cond, &st->lock,
+                                (int)((deadline - now + 999) / 1000));
+        }
+    } else if (req.interrupt.val == 0) {
+        st->t2_wrote = true;
+        qemu_cond_broadcast(&st->cond);
+    }
+    st->last_wire_val = req.interrupt.val != 0;
+    st->wire_count++;
+    qemu_mutex_unlock(&st->lock);
+}
+
+static void *gpio_concurrent_t1(void *opaque)
+{
+    GpioConcurrentState *st = opaque;
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(st->gpio_obj), 0), 1);
+    return NULL;
+}
+
+static void *gpio_concurrent_t2(void *opaque)
+{
+    GpioConcurrentState *st = opaque;
+
+    /* Wait until thread 1 has entered rp_write() before driving the opposite level. */
+    qemu_mutex_lock(&st->lock);
+    while (!st->t1_in_write) {
+        qemu_cond_wait(&st->cond, &st->lock);
+    }
+    qemu_mutex_unlock(&st->lock);
+
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(st->gpio_obj), 0), 0);
+    return NULL;
+}
+
+static void test_gpio_concurrent_cache_matches_wire(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    Object *gpio_obj = object_new(TYPE_REMOTE_PORT_GPIO);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    RemotePortGPIO *rpg = REMOTE_PORT_GPIO(gpio_obj);
+    GpioConcurrentState st = {
+        .gpio_obj = gpio_obj,
+        .last_wire_val = -1,
+    };
+    QemuThread t1, t2;
+    int before_count;
+    int final_wire;
+
+    qemu_mutex_init(&st.lock);
+    qemu_cond_init(&st.cond);
+
+    object_property_add_child(object_get_root(), "rp-gpio-conc", rp_obj);
+    qatomic_store_release(&rp->reset_done, true);
+    qatomic_store_release(&rp->hello_received, true);
+    rp->peer.caps.wire_posted_updates = true;
+    active_peer = NULL;
+    active_slot = NULL;
+    gpio_drop_sync_resp = false;
+    wait_slot_hook = NULL;
+    wait_hello_hook = NULL;
+    tx_calls = 0;
+
+    object_property_set_link(gpio_obj, "rp-adaptor0", rp_obj, &error_abort);
+    object_property_set_uint(gpio_obj, "rp-chan0", 5, &error_abort);
+    object_property_set_uint(gpio_obj, "num-gpios", 2, &error_abort);
+    object_property_set_bool(gpio_obj, "posted-updates", true, &error_abort);
+    DEVICE_GET_CLASS(gpio_obj)->realize(DEVICE(gpio_obj), &error_abort);
+
+    gpio_conc_state = &st;
+    rp_write_hook = gpio_concurrent_write_hook;
+
+    qemu_thread_create(&t1, "gpio-t1", gpio_concurrent_t1, &st,
+                       QEMU_THREAD_JOINABLE);
+    qemu_thread_create(&t2, "gpio-t2", gpio_concurrent_t2, &st,
+                       QEMU_THREAD_JOINABLE);
+    qemu_thread_join(&t1);
+    qemu_thread_join(&t2);
+
+    rp_write_hook = NULL;
+    gpio_conc_state = NULL;
+
+    final_wire = st.last_wire_val;
+    g_assert_cmpint(st.wire_count, ==, 2);
+    g_assert_cmpint(qatomic_read(&rpg->cache[0]), ==, final_wire);
+
+    /* Driving the opposite of the final wire level must NOT be dropped by cache. */
+    before_count = tx_calls;
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), !final_wire);
+    g_assert_cmpint(tx_calls, ==, before_count + 1);
+
+    DEVICE_GET_CLASS(gpio_obj)->unrealize(DEVICE(gpio_obj));
+    qemu_cond_destroy(&st.cond);
+    qemu_mutex_destroy(&st.lock);
+    object_unref(gpio_obj);
+    object_unparent(rp_obj);
+    object_unref(rp_obj);
+}
+
+typedef struct GpioReentrantWriteState {
+    Object *gpio_obj;
+    bool injected;
+    int reenter_irq;
+    int reenter_val;
+    int wire_count;
+    int wire_irqs[4];
+    int wire_vals[4];
+} GpioReentrantWriteState;
+
+static GpioReentrantWriteState *gpio_reent_write_state;
+
+static void gpio_reentrant_write_hook(RemotePort *s, const void *buf,
+                                      size_t count)
+{
+    GpioReentrantWriteState *st = gpio_reent_write_state;
+    struct rp_pkt req;
+
+    if (!st) {
+        return;
+    }
+
+    memcpy(&req, buf, MIN(count, sizeof(req)));
+    rp_decode_hdr(&req);
+    rp_decode_payload(&req);
+    if (req.hdr.cmd != RP_CMD_interrupt) {
+        return;
+    }
+
+    if (st->wire_count < (int)ARRAY_SIZE(st->wire_vals)) {
+        st->wire_irqs[st->wire_count] = req.interrupt.line;
+        st->wire_vals[st->wire_count] = req.interrupt.val != 0;
+    }
+    st->wire_count++;
+
+    /*
+     * Simulate rp_write() -> rp_write_backoff() -> rp_event_read_and_process()
+     * -> rp_process() synchronously re-entering rp_gpio_handler() on the same
+     * thread while the outer rp_write() is still in flight.
+     */
+    if (!st->injected) {
+        st->injected = true;
+        qemu_set_irq(qdev_get_gpio_in(DEVICE(st->gpio_obj), st->reenter_irq),
+                     st->reenter_val);
+    }
+}
+
+static void test_gpio_reentrant_write_does_not_deadlock(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    Object *gpio_obj = object_new(TYPE_REMOTE_PORT_GPIO);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    RemotePortGPIO *rpg = REMOTE_PORT_GPIO(gpio_obj);
+    GpioReentrantWriteState st;
+
+    object_property_add_child(object_get_root(), "rp-gpio-reent-write", rp_obj);
+    qatomic_store_release(&rp->reset_done, true);
+    qatomic_store_release(&rp->hello_received, true);
+    rp->peer.caps.wire_posted_updates = true;
+    active_peer = NULL;
+    active_slot = NULL;
+    gpio_drop_sync_resp = false;
+    wait_slot_hook = NULL;
+    wait_hello_hook = NULL;
+    tx_calls = 0;
+
+    object_property_set_link(gpio_obj, "rp-adaptor0", rp_obj, &error_abort);
+    object_property_set_uint(gpio_obj, "rp-chan0", 6, &error_abort);
+    object_property_set_uint(gpio_obj, "num-gpios", 4, &error_abort);
+    object_property_set_bool(gpio_obj, "posted-updates", true, &error_abort);
+    DEVICE_GET_CLASS(gpio_obj)->realize(DEVICE(gpio_obj), &error_abort);
+
+    /* Case 1: Same-line re-entrancy during rp_write() must not self-deadlock. */
+    memset(&st, 0, sizeof(st));
+    st.gpio_obj = gpio_obj;
+    st.reenter_irq = 0;
+    st.reenter_val = 0;
+    gpio_reent_write_state = &st;
+    rp_write_hook = gpio_reentrant_write_hook;
+
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+
+    rp_write_hook = NULL;
+    gpio_reent_write_state = NULL;
+    g_assert_cmpint(st.wire_count, ==, 2);
+    g_assert_cmpint(st.wire_irqs[0], ==, 0);
+    g_assert_cmpint(st.wire_vals[0], ==, 1);
+    g_assert_cmpint(st.wire_irqs[1], ==, 0);
+    g_assert_cmpint(st.wire_vals[1], ==, 0);
+    g_assert_cmpint(qatomic_read(&rpg->cache[0]), ==, 0);
+
+    /* Case 2: Cross-line re-entrancy during rp_write() must not self-deadlock. */
+    memset(&st, 0, sizeof(st));
+    st.gpio_obj = gpio_obj;
+    st.reenter_irq = 1;
+    st.reenter_val = 1;
+    gpio_reent_write_state = &st;
+    rp_write_hook = gpio_reentrant_write_hook;
+
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+
+    rp_write_hook = NULL;
+    gpio_reent_write_state = NULL;
+    g_assert_cmpint(st.wire_count, ==, 2);
+    g_assert_cmpint(qatomic_read(&rpg->cache[0]), ==, 1);
+    g_assert_cmpint(qatomic_read(&rpg->cache[1]), ==, 1);
+
+    DEVICE_GET_CLASS(gpio_obj)->unrealize(DEVICE(gpio_obj));
+    object_unref(gpio_obj);
+    object_unparent(rp_obj);
+    object_unref(rp_obj);
+}
+
+static void gpio_clear_hello_hook(RemotePort *s)
+{
+    qatomic_store_release(&s->hello_received, false);
+}
+
+static void test_gpio_no_send_or_cache_before_hello(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    Object *gpio_obj = object_new(TYPE_REMOTE_PORT_GPIO);
+    RemotePortGPIO *gpio = REMOTE_PORT_GPIO(gpio_obj);
+    DeviceState *dev = DEVICE(gpio_obj);
+
+    object_property_add_child(object_get_root(), "rp-gpio-no-hello", rp_obj);
+    qatomic_store_release(&rp->reset_done, true);
+    qatomic_store_release(&rp->hello_received, true);
+    rp->peer.caps.wire_posted_updates = true;
+    active_peer = NULL;
+    active_slot = NULL;
+
+    object_property_set_link(gpio_obj, "rp-adaptor0", rp_obj, &error_abort);
+    object_property_set_uint(gpio_obj, "rp-chan0", 1, &error_abort);
+    object_property_set_uint(gpio_obj, "num-gpios", 4, &error_abort);
+    DEVICE_GET_CLASS(gpio_obj)->realize(dev, &error_abort);
+
+    /*
+     * Simulate a reconnect clearing hello_received between rp_wait_hello()
+     * returning and the send loop checking session state.
+     */
+    wait_hello_hook = gpio_clear_hello_hook;
+    tx_calls = 0;
+    qemu_set_irq(qdev_get_gpio_in(dev, 0), 1);
+    wait_hello_hook = NULL;
+
+    g_assert_cmpuint(tx_calls, ==, 0);
+    g_assert_cmpint(gpio->cache[0], ==, -1);
+
+    DEVICE_GET_CLASS(gpio_obj)->unrealize(dev);
+    object_unref(gpio_obj);
+    object_unparent(rp_obj);
+    object_unref(rp_obj);
+}
+
+static void test_gpio_no_posted_send_on_hello_clear_after_unlock(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    Object *gpio_obj = object_new(TYPE_REMOTE_PORT_GPIO);
+    RemotePortGPIO *gpio = REMOTE_PORT_GPIO(gpio_obj);
+    DeviceState *dev = DEVICE(gpio_obj);
+
+    object_property_add_child(object_get_root(), "rp-gpio-toctou-hello", rp_obj);
+    qatomic_store_release(&rp->reset_done, true);
+    qatomic_store_release(&rp->hello_received, true);
+    rp->peer.caps.wire_posted_updates = true;
+    active_peer = NULL;
+    active_slot = NULL;
+
+    object_property_set_link(gpio_obj, "rp-adaptor0", rp_obj, &error_abort);
+    object_property_set_uint(gpio_obj, "rp-chan0", 1, &error_abort);
+    object_property_set_uint(gpio_obj, "num-gpios", 4, &error_abort);
+    DEVICE_GET_CLASS(gpio_obj)->realize(dev, &error_abort);
+
+    /*
+     * Simulate a concurrent reconnect clearing hello_received right after
+     * rp_gpio_handler() releases cache_lock and before wait_resp is evaluated.
+     */
+    new_id_hook = gpio_clear_hello_hook;
+    tx_calls = 0;
+    qemu_set_irq(qdev_get_gpio_in(dev, 0), 1);
+    new_id_hook = NULL;
+
+    g_assert_cmpuint(tx_calls, ==, 0);
+    g_assert_cmpint(gpio->cache[0], ==, -1);
+
+    DEVICE_GET_CLASS(gpio_obj)->unrealize(dev);
+    object_unref(gpio_obj);
+    object_unparent(rp_obj);
+    object_unref(rp_obj);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -443,6 +1059,22 @@ int main(int argc, char **argv)
                     test_dpkt_shrink_after_large_alloc);
     g_test_add_func("/remote-port/proto/cmd-to-string-out-of-range",
                     test_cmd_to_string_out_of_range);
+    g_test_add_func("/remote-port/gpio/unrealize-deasserts-outputs",
+                    test_gpio_unrealize_deasserts_outputs);
+    g_test_add_func("/remote-port/gpio/sync-failed-resp-does-not-cache",
+                    test_gpio_sync_failed_resp_does_not_cache);
+    g_test_add_func("/remote-port/gpio/sync-reentrant-and-reset-cache",
+                    test_gpio_sync_reentrant_and_reset_do_not_overwrite_cache);
+    g_test_add_func("/remote-port/gpio/recheck-state-after-wait-hello",
+                    test_gpio_recheck_state_after_wait_hello);
+    g_test_add_func("/remote-port/gpio/concurrent-cache-matches-wire",
+                    test_gpio_concurrent_cache_matches_wire);
+    g_test_add_func("/remote-port/gpio/reentrant-write-does-not-deadlock",
+                    test_gpio_reentrant_write_does_not_deadlock);
+    g_test_add_func("/remote-port/gpio/no-send-or-cache-before-hello",
+                    test_gpio_no_send_or_cache_before_hello);
+    g_test_add_func("/remote-port/gpio/no-posted-send-on-hello-clear-after-unlock",
+                    test_gpio_no_posted_send_on_hello_clear_after_unlock);
 
     return g_test_run();
 }

@@ -480,22 +480,6 @@ RemotePortRespSlot *rp_dev_wait_slot(RemotePort *s, RemotePortRespSlot *slot)
     return rp_dev_timed_wait_slot(s, slot, 0);
 }
 
-RemotePortRespSlot *rp_dev_timed_wait_resp(RemotePort *s, uint32_t dev,
-                                           uint32_t id, int timems)
-{
-    RemotePortRespSlot *slot = rp_dev_alloc_slot(s, dev, id);
-
-    if (!slot) {
-        return NULL;
-    }
-    return rp_dev_timed_wait_slot(s, slot, timems);
-}
-
-RemotePortRespSlot *rp_dev_wait_resp(RemotePort *s, uint32_t dev, uint32_t id)
-{
-    return rp_dev_timed_wait_resp(s, dev, id, 0);
-}
-
 RemotePortDynPkt *rp_wait_resp(RemotePort *s)
 {
     if (++s->wait_depth == 1) {
