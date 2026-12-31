@@ -41,4 +41,3 @@ config EIF
 
 config REMOTE_PORT
     bool
-    select PTIMER

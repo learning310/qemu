@@ -797,6 +797,14 @@ int vm_prepare_start(bool step_pending)
     runstate_set(state);
     vm_state_notify(1, state);
     vm_was_suspended = false;
+    if (!ret && !cpu_ticks_enabled()) {
+        /*
+         * A vm_state_change handler (e.g. an active Remote Port sync barrier)
+         * disabled ticks to keep vCPUs paused until its barrier completes;
+         * skip resume_all_vcpus() so vCPUs cannot advance past the barrier.
+         */
+        ret = 1;
+    }
     return ret;
 }
 

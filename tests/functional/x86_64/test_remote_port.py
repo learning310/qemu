@@ -8917,6 +8917,404 @@ class RemotePortTest(QemuSystemTest):
         self.assertEqual(read_val["cap_hdr"], 0xffffffff)
         self.assertEqual(rpc_addrs, [(0x34, 4), (0x04, 4), (0x80, 4)])
 
+    def _run_async_sync_barrier_qmp_test(self, extra_qemu_args):
+        """Async sync_timer_hit must keep QMP responsive AND freeze virtual clock."""
+        self.require_device("remote-port")
+
+        rp_sock = self._sock_path(f"rp-asyncsync-{time.monotonic_ns()}.sock")
+        qmp_sock = self._sock_path(f"qmp-asyncsync-{time.monotonic_ns()}.sock")
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+
+        hold_next_sync = threading.Event()
+        sync_held = threading.Event()
+        release_sync = threading.Event()
+        next_sync_seen = threading.Event()
+        stop_peer = threading.Event()
+        peer_errors = []
+        sync_ts = []
+
+        def peer_thread():
+            conn = None
+            held_once = False
+            try:
+                rp_srv.settimeout(5)
+                conn, _ = rp_srv.accept()
+                conn.settimeout(5)
+                hello = _recv_pkt(conn)
+                self.assertIsNotNone(hello)
+                self.assertEqual(hello[0], RP_CMD_HELLO)
+                _send_hello(conn)
+                while not stop_peer.is_set():
+                    pkt = _recv_pkt(conn)
+                    if pkt is None:
+                        break
+                    cmd, _, pid, flags, dev, body = pkt
+                    if cmd == RP_CMD_SYNC and not (flags & RP_PKT_FLAGS_RESPONSE):
+                        (ts,) = struct.unpack(">Q", body[:8])
+                        if hold_next_sync.is_set():
+                            sync_ts.append(ts)
+                            sync_held.set()
+                            release_sync.wait(timeout=5)
+                            hold_next_sync.clear()
+                            held_once = True
+                        elif held_once and not next_sync_seen.is_set():
+                            sync_ts.append(ts)
+                            next_sync_seen.set()
+                        conn.sendall(struct.pack(
+                            ">5I", RP_CMD_SYNC, len(body), pid,
+                            RP_PKT_FLAGS_RESPONSE, dev,
+                        ) + body)
+            except Exception as exc:
+                if not stop_peer.is_set():
+                    peer_errors.append(exc)
+            finally:
+                if conn:
+                    conn.close()
+                rp_srv.close()
+
+        t_peer = threading.Thread(target=peer_thread, daemon=True)
+        t_peer.start()
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "tcg",
+            *extra_qemu_args,
+            "-display", "none", "-nodefaults",
+            "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+            "-chardev", f"socket,id=rpc,path={rp_sock}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc,"
+                       "sync=on,sync-quantum=10000000",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        qmp = None
+        try:
+            deadline = time.monotonic() + 5
+            while not os.path.exists(qmp_sock) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qmp.settimeout(5)
+            qmp.connect(qmp_sock)
+            qmp.recv(4096)
+            qmp.sendall(b'{"execute":"qmp_capabilities"}\n')
+            qmp.recv(4096)
+
+            hold_next_sync.set()
+            self.assertTrue(sync_held.wait(timeout=5))
+            time.sleep(0.05)
+
+            # Peer holds RP_CMD_SYNC for 0.6s; QMP must still respond promptly.
+            timer = threading.Timer(0.6, release_sync.set)
+            timer.start()
+            t0 = time.monotonic()
+            qmp.sendall(b'{"execute":"query-status"}\n')
+            resp = qmp.recv(4096)
+            dt = time.monotonic() - t0
+            self.assertIn(b'"running"', resp)
+            self.assertLess(dt, 0.25, f"QMP blocked for {dt:.3f}s during sync")
+
+            # After peer replies, async completion must resume vCPUs/clock and
+            # re-arm the next sync without 0.6s of virtual clock drift.
+            self.assertTrue(next_sync_seen.wait(timeout=5))
+            self.assertEqual(peer_errors, [])
+            self.assertEqual(len(sync_ts), 2)
+            drift_ns = sync_ts[1] - sync_ts[0]
+            self.assertLess(
+                drift_ns, 150_000_000,
+                f"Virtual clock drifted {drift_ns / 1e6:.1f}ms during 600ms sync barrier",
+            )
+        finally:
+            stop_peer.set()
+            release_sync.set()
+            if qmp is not None:
+                qmp.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+            t_peer.join(timeout=4)
+            for p in (rp_sock, qmp_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_async_sync_does_not_block_main_loop_qmp(self):
+        """Async sync_timer_hit under TCG must keep QMP responsive and bound clock drift."""
+        self._run_async_sync_barrier_qmp_test([])
+
+    def test_icount_async_sync_does_not_block_main_loop_qmp(self):
+        """Async sync_timer_hit under -icount must keep QMP responsive and bound clock drift."""
+        self._run_async_sync_barrier_qmp_test(["-icount", "shift=0,sleep=off"])
+
+    def test_icount_sleep_async_sync_does_not_block_main_loop_qmp(self):
+        """Async sync_timer_hit under -icount sleep=on must freeze virtual clock and not warp."""
+        self._run_async_sync_barrier_qmp_test(["-icount", "shift=0,sleep=on"])
+
+    def test_icount_auto_async_sync_does_not_block_main_loop_qmp(self):
+        """Async sync_timer_hit under -icount shift=auto must freeze virtual clock without adjusting shift."""
+        self._run_async_sync_barrier_qmp_test(["-icount", "shift=auto,sleep=on"])
+
+    def test_async_sync_stop_cont_keeps_vcpus_paused(self):
+        """QMP stop/cont during an in-flight async sync must not let vCPUs advance past the barrier."""
+        self.require_device("remote-port")
+
+        rp_sock = tempfile.mktemp(prefix="rp_stop_cont_", suffix=".sock")
+        qmp_sock = tempfile.mktemp(prefix="rp_stop_cont_qmp_", suffix=".sock")
+        hold_next_sync = threading.Event()
+        sync_held = threading.Event()
+        release_sync = threading.Event()
+        next_sync_seen = threading.Event()
+        stop_peer = threading.Event()
+        peer_errors = []
+        sync_ts = []
+
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+        rp_srv.settimeout(5)
+
+        def peer_thread():
+            conn = None
+            try:
+                conn, _ = rp_srv.accept()
+                conn.settimeout(5)
+                _recv_pkt(conn)
+                _send_hello(conn)
+
+                held_once = False
+                while not stop_peer.is_set():
+                    try:
+                        pkt = _recv_pkt(conn)
+                    except (socket.timeout, EOFError, ConnectionError, OSError):
+                        break
+                    if pkt is None:
+                        break
+                    cmd, _, pid, flags, dev, body = pkt
+                    if cmd == RP_CMD_SYNC and not (flags & RP_PKT_FLAGS_RESPONSE):
+                        (ts,) = struct.unpack(">Q", body[:8])
+                        if hold_next_sync.is_set():
+                            sync_ts.append(ts)
+                            sync_held.set()
+                            release_sync.wait(timeout=5)
+                            hold_next_sync.clear()
+                            held_once = True
+                        elif held_once and not next_sync_seen.is_set():
+                            sync_ts.append(ts)
+                            next_sync_seen.set()
+                        conn.sendall(struct.pack(
+                            ">5I", RP_CMD_SYNC, len(body), pid,
+                            RP_PKT_FLAGS_RESPONSE, dev,
+                        ) + body)
+            except Exception as exc:
+                if not stop_peer.is_set():
+                    peer_errors.append(exc)
+            finally:
+                if conn:
+                    conn.close()
+                rp_srv.close()
+
+        t_peer = threading.Thread(target=peer_thread, daemon=True)
+        t_peer.start()
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "tcg",
+            "-icount", "shift=0,sleep=off",
+            "-display", "none", "-nodefaults",
+            "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+            "-chardev", f"socket,id=rpc,path={rp_sock}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc,"
+                       "sync=on,sync-quantum=10000000",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        qmp = None
+        try:
+            deadline = time.monotonic() + 5
+            while not os.path.exists(qmp_sock) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qmp.settimeout(5)
+            qmp.connect(qmp_sock)
+            qmp_f = qmp.makefile("rwb", buffering=0)
+
+            def qmp_cmd(payload):
+                qmp_f.write((json.dumps(payload) + "\n").encode())
+                while True:
+                    line = qmp_f.readline()
+                    if not line:
+                        raise EOFError("QMP closed")
+                    obj = json.loads(line)
+                    if "return" in obj or "error" in obj:
+                        return obj
+
+            qmp_f.readline()  # greeting
+            qmp_cmd({"execute": "qmp_capabilities"})
+
+            hold_next_sync.set()
+            self.assertTrue(sync_held.wait(timeout=5))
+            time.sleep(0.05)
+
+            regs_before = qmp_cmd({
+                "execute": "human-monitor-command",
+                "arguments": {"command-line": "info registers"},
+            })["return"]
+
+            for _ in range(10):
+                qmp_cmd({"execute": "stop"})
+                qmp_cmd({"execute": "cont"})
+                time.sleep(0.01)
+
+            regs_after = qmp_cmd({
+                "execute": "human-monitor-command",
+                "arguments": {"command-line": "info registers"},
+            })["return"]
+            self.assertEqual(
+                regs_after, regs_before,
+                "vCPU state advanced during QMP stop/cont while async sync barrier was held",
+            )
+
+            release_sync.set()
+            self.assertTrue(next_sync_seen.wait(timeout=5))
+            self.assertEqual(peer_errors, [])
+            self.assertEqual(len(sync_ts), 2)
+        finally:
+            stop_peer.set()
+            release_sync.set()
+            if qmp is not None:
+                qmp.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+            t_peer.join(timeout=4)
+            for path in (rp_sock, qmp_sock):
+                if os.path.exists(path):
+                    os.unlink(path)
+
+    def test_lazy_sync_timer_deferred_by_mmio(self):
+        """Non-posted MMIO at t=50000 must lazily defer sync timer to t=150000."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-master")
+
+        done = threading.Event()
+        sync_timestamps = []
+
+        def qtest(qt):
+            # Step halfway through quantum (100000 ns) and perform MMIO read.
+            qt.cmd("clock_step 50000")
+            self.assertEqual(qt.readl(0xF0000000), 0xBEEF0001)
+            # At t=100000 the initial timer wakes, sees last_sync_ns=50000,
+            # and re-arms lazily to 150000 without sending RP_CMD_SYNC.
+            qt.cmd("clock_step 50000")
+            # At t=150000 RP_CMD_SYNC fires.
+            qt.cmd("clock_step 50000")
+            self.assertTrue(done.wait(timeout=6))
+
+        def peer(conn):
+            while len(sync_timestamps) < 1:
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                cmd, _, pid, flags, dev, body = pkt
+                if cmd == RP_CMD_READ:
+                    ts, attrs, addr, alen, width, sw, _, _ = _unpack_busaccess_ext(body)
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_READ, pid, RP_PKT_FLAGS_RESPONSE, dev,
+                        addr, alen, stream_width=sw, attrs=attrs,
+                        data=struct.pack("<I", 0xBEEF0001), ts=ts, width=width,
+                    ))
+                elif cmd == RP_CMD_SYNC and not (flags & RP_PKT_FLAGS_RESPONSE):
+                    (ts,) = struct.unpack(">Q", body[:8])
+                    sync_timestamps.append(ts)
+                    conn.sendall(_pack_sync(pid, RP_PKT_FLAGS_RESPONSE, dev, ts))
+            self.assertEqual(sync_timestamps[0], 150000)
+            done.set()
+
+        # Run with sync=on,sync-quantum=100000 on remote-port.
+        rp_sock = self._sock_path(f"rp-lazysync-{time.monotonic_ns()}.sock")
+        qt_sock = self._sock_path(f"qt-lazysync-{time.monotonic_ns()}.sock")
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+        qt_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        qt_srv.bind(qt_sock)
+        qt_srv.listen(1)
+        errors = []
+        hello_done = threading.Event()
+        shutdown_ev = threading.Event()
+
+        def peer_thread():
+            conn = None
+            try:
+                rp_srv.settimeout(5)
+                conn, _ = rp_srv.accept()
+                conn.settimeout(4)
+                hello = _recv_pkt(conn)
+                self.assertIsNotNone(hello)
+                self.assertEqual(hello[0], RP_CMD_HELLO)
+                _send_hello(conn)
+                hello_done.set()
+                peer(conn)
+                shutdown_ev.wait(timeout=4)
+            except Exception as exc:
+                errors.append(("peer", exc))
+                hello_done.set()
+                done.set()
+            finally:
+                if conn:
+                    conn.close()
+                rp_srv.close()
+                if os.path.exists(rp_sock):
+                    os.unlink(rp_sock)
+
+        def qtest_thread():
+            conn = None
+            qt = None
+            try:
+                qt_srv.settimeout(5)
+                conn, _ = qt_srv.accept()
+                conn.settimeout(4)
+                self.assertTrue(hello_done.wait(timeout=4))
+                qt = _QTestClient(conn)
+                qtest(qt)
+            except Exception as exc:
+                errors.append(("qtest", exc))
+            finally:
+                if qt:
+                    qt._f.close()
+                if conn:
+                    conn.close()
+                qt_srv.close()
+                if os.path.exists(qt_sock):
+                    os.unlink(qt_sock)
+
+        t_peer = threading.Thread(target=peer_thread)
+        t_qt = threading.Thread(target=qtest_thread)
+        t_peer.start()
+        t_qt.start()
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "qtest",
+            "-qtest", f"unix:{qt_sock}",
+            "-display", "none", "-nodefaults",
+            "-chardev", f"socket,id=rpc,path={rp_sock}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc,sync=on,sync-quantum=100000",
+            "-device", "remote-port-memory-master,rp-adaptor0=rp0,rp-chan0=0,"
+                       "map-num=1,map-offset=0xf0000000,map-size=0x1000,relative=true",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            t_qt.join(timeout=8)
+            self.assertEqual(errors, [])
+            self.assertEqual(sync_timestamps, [150000])
+        finally:
+            shutdown_ev.set()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+            t_peer.join(timeout=4)
+
     def test_rx_queue_large_dma_write_and_reconnect_clears_rx_buf(self):
         """1 MiB DMA writes bypass rx_buf and shrink cleanly; reconnect clears stale rx_buf."""
         self.require_device("remote-port")
@@ -9465,6 +9863,591 @@ class RemotePortTest(QemuSystemTest):
             if os.path.exists(rp_sock):
                 os.unlink(rp_sock)
 
+
+    def test_async_sync_pause_bh_concurrent_mmio_no_deadlock(self):
+        """Completing async sync on a vCPU mid-MMIO must not deadlock pause_all_vcpus()."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-master")
+        self.require_device("remote-port-memory-slave")
+
+        tag = time.monotonic_ns()
+        rp_sock = self._sock_path(f"rp-pausedl-{tag}.sock")
+        qmp_sock = self._sock_path(f"qmp-pausedl-{tag}.sock")
+        bios_path = self._sock_path(f"bios-pausedl-{tag}.bin")
+
+        # 64 KiB real-mode BIOS: each TB runs 200 x fsin (>100us) before
+        # executing an MMIO read at 0xa0000, so sync_timer_hit() + pause_bh
+        # enter pause_all_vcpus() while the vCPU is mid-TB and about to acquire
+        # BQL for MMIO.
+        bios = bytearray(65536)
+        bios[0xfff0:0xfff5] = bytes([0xea, 0x00, 0x00, 0x00, 0xf0])
+        code = bytearray()
+        code += bytes([0xb8, 0x00, 0xa0, 0x8e, 0xd8])  # mov ax, 0xa000; mov ds, ax
+        code += bytes([0xd9, 0xe8])                    # fld1
+        outer_off = len(code)
+        code += bytes([0xd9, 0xfe] * 200)              # 200 x fsin in one TB
+        code += bytes([0xa0, 0x00, 0x00])              # mov al, [0]
+        rel = outer_off - (len(code) + 3)
+        code += struct.pack("<Bh", 0xe9, rel)          # jmp near outer
+        bios[0x0000:len(code)] = code
+        with open(bios_path, "wb") as f:
+            f.write(bios)
+
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+
+        stop_peer = threading.Event()
+        interleaved_ev = threading.Event()
+        peer_errors = []
+        stats = {"interleaved": 0, "dma_rsps": 0}
+
+        def peer_thread():
+            conn = None
+            dma_id = 9000
+            pending_sync = None
+            try:
+                rp_srv.settimeout(5)
+                conn, _ = rp_srv.accept()
+                conn.settimeout(2)
+                hello = _recv_pkt(conn)
+                self.assertIsNotNone(hello)
+                self.assertEqual(hello[0], RP_CMD_HELLO)
+                _send_hello(conn)
+
+                while not stop_peer.is_set():
+                    try:
+                        pkt = _recv_pkt(conn)
+                    except socket.timeout:
+                        if pending_sync is not None:
+                            spid, sdev, sbody = pending_sync
+                            pending_sync = None
+                            conn.sendall(struct.pack(
+                                ">5I", RP_CMD_SYNC, len(sbody), spid,
+                                RP_PKT_FLAGS_RESPONSE, sdev,
+                            ) + sbody)
+                        continue
+                    if pkt is None:
+                        break
+                    cmd, _, pid, flags, dev, body = pkt
+                    if cmd == RP_CMD_SYNC and not (flags & RP_PKT_FLAGS_RESPONSE):
+                        pending_sync = (pid, dev, body)
+                        conn.settimeout(0.05)
+                    elif cmd == RP_CMD_WRITE and (flags & RP_PKT_FLAGS_RESPONSE):
+                        stats["dma_rsps"] += 1
+                    elif cmd == RP_CMD_READ and not (flags & RP_PKT_FLAGS_RESPONSE):
+                        ts, attrs, addr, alen, width, sw, _, _ = _unpack_busaccess_ext(body)
+                        if pending_sync is not None:
+                            spid, sdev, sbody = pending_sync
+                            pending_sync = None
+                            conn.settimeout(2)
+                            # Reply to SYNC (sets async_done=true) followed by a
+                            # peer DMA write to wake the vCPU's rp_dev_timed_wait_slot()
+                            # so it runs rp_complete_async_sync() while holding BQL
+                            # inside pause_all_vcpus().
+                            dma_id += 1
+                            conn.sendall(
+                                struct.pack(
+                                    ">5I", RP_CMD_SYNC, len(sbody), spid,
+                                    RP_PKT_FLAGS_RESPONSE, sdev,
+                                ) + sbody
+                                + _pack_busaccess_ext(
+                                    RP_CMD_WRITE, dma_id, 0, 1,
+                                    addr=0x10000, length=4, stream_width=4,
+                                    data=b"\x11\x22\x33\x44",
+                                )
+                            )
+                            stats["interleaved"] += 1
+                            if stats["interleaved"] >= 3:
+                                interleaved_ev.set()
+                            time.sleep(0.015)
+                        conn.sendall(_pack_busaccess_ext(
+                            RP_CMD_READ, pid, RP_PKT_FLAGS_RESPONSE, dev,
+                            addr, alen, stream_width=sw, attrs=attrs,
+                            data=b"\x5a" * alen, ts=ts, width=width,
+                        ))
+            except Exception as exc:
+                if not stop_peer.is_set():
+                    peer_errors.append(exc)
+            finally:
+                if conn:
+                    conn.close()
+                rp_srv.close()
+
+        t_peer = threading.Thread(target=peer_thread, daemon=True)
+        t_peer.start()
+
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "pc", "-accel", "tcg", "-smp", "1",
+            "-bios", bios_path,
+            "-display", "none", "-nodefaults",
+            "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+            "-chardev", f"socket,id=rpc,path={rp_sock}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc,"
+                       "sync=on,sync-quantum=50000",
+            "-device", "remote-port-memory-master,rp-adaptor0=rp0,rp-chan0=0,"
+                       "map-num=1,map-offset=0xa0000,map-size=0x1000,relative=true",
+            "-device", "remote-port-memory-slave,rp-adaptor0=rp0,rp-chan0=1",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        qmp = None
+        try:
+            deadline = time.monotonic() + 5
+            while not os.path.exists(qmp_sock) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qmp.settimeout(2)
+            qmp.connect(qmp_sock)
+            qmp.recv(4096)
+            qmp.sendall(b'{"execute":"qmp_capabilities"}\n')
+            qmp.recv(4096)
+
+            self.assertTrue(
+                interleaved_ev.wait(timeout=5),
+                f"Did not observe interleaved sync+MMIO events: {stats}",
+            )
+            # Probe QMP repeatedly after interleaved completions; without the
+            # rp_sync_pausing guard, the main loop deadlocks in pause_all_vcpus().
+            for _ in range(5):
+                qmp.sendall(b'{"execute":"query-status"}\n')
+                resp = qmp.recv(4096)
+                self.assertIn(b'"running"', resp)
+                time.sleep(0.05)
+
+            self.assertEqual(peer_errors, [])
+            self.assertGreaterEqual(stats["dma_rsps"], 1)
+        finally:
+            stop_peer.set()
+            if qmp is not None:
+                qmp.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+            t_peer.join(timeout=4)
+            for p in (rp_sock, qmp_sock, bios_path):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+
+    def test_async_sync_completes_while_waiting_in_mmio_slot(self):
+        """An async SYNC response arriving during rp_dev_timed_wait_slot() must wake the waiter and resume ticks."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-master")
+
+        tag = time.monotonic_ns()
+        rp_sock = self._sock_path(f"rp-asyncwake-{tag}.sock")
+        qmp_sock = self._sock_path(f"qmp-asyncwake-{tag}.sock")
+
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+
+        stop_peer = threading.Event()
+        sync_held = threading.Event()
+        peer_errors = []
+        read_timestamps = []
+
+        def peer_thread():
+            conn = None
+            pending_sync = None
+            try:
+                rp_srv.settimeout(5)
+                conn, _ = rp_srv.accept()
+                conn.settimeout(2)
+                hello = _recv_pkt(conn)
+                self.assertIsNotNone(hello)
+                self.assertEqual(hello[0], RP_CMD_HELLO)
+                _send_hello(conn)
+
+                while not stop_peer.is_set() and len(read_timestamps) < 2:
+                    pkt = _recv_pkt(conn)
+                    if pkt is None:
+                        break
+                    cmd, _, pid, flags, dev, body = pkt
+                    if cmd == RP_CMD_SYNC and not (flags & RP_PKT_FLAGS_RESPONSE):
+                        if pending_sync is None and not read_timestamps:
+                            pending_sync = (pid, dev, body)
+                            sync_held.set()
+                        else:
+                            conn.sendall(struct.pack(
+                                ">5I", RP_CMD_SYNC, len(body), pid,
+                                RP_PKT_FLAGS_RESPONSE, dev,
+                            ) + body)
+                    elif cmd == RP_CMD_READ and not (flags & RP_PKT_FLAGS_RESPONSE):
+                        ts, attrs, addr, alen, width, sw, _, _ = _unpack_busaccess_ext(body)
+                        read_timestamps.append(ts)
+                        if pending_sync is not None:
+                            spid, sdev, sbody = pending_sync
+                            pending_sync = None
+                            # Reply ONLY to SYNC while QEMU is blocked inside
+                            # rp_dev_timed_wait_slot() waiting for this READ.
+                            conn.sendall(struct.pack(
+                                ">5I", RP_CMD_SYNC, len(sbody), spid,
+                                RP_PKT_FLAGS_RESPONSE, sdev,
+                            ) + sbody)
+                            # Hold the READ response for 120ms so that if
+                            # async_done wakes rp_dev_timed_wait_slot(),
+                            # cpu_enable_ticks() runs immediately and the
+                            # virtual clock advances by ~120ms before the
+                            # second READ is issued.
+                            time.sleep(0.12)
+                        conn.sendall(_pack_busaccess_ext(
+                            RP_CMD_READ, pid, RP_PKT_FLAGS_RESPONSE, dev,
+                            addr, alen, stream_width=sw, attrs=attrs,
+                            data=b"\x5a" * alen, ts=ts, width=width,
+                        ))
+            except Exception as exc:
+                if not stop_peer.is_set():
+                    peer_errors.append(exc)
+            finally:
+                if conn:
+                    conn.close()
+                rp_srv.close()
+
+        t_peer = threading.Thread(target=peer_thread, daemon=True)
+        t_peer.start()
+
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "pc", "-accel", "tcg", "-smp", "1",
+            "-display", "none", "-nodefaults",
+            "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+            "-chardev", f"socket,id=rpc,path={rp_sock}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc,"
+                       "sync=on,sync-quantum=5000000",
+            "-device", "remote-port-memory-master,rp-adaptor0=rp0,rp-chan0=0,"
+                       "map-num=1,map-offset=0xa0000,map-size=0x1000,relative=true",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        qmp = None
+        try:
+            deadline = time.monotonic() + 5
+            while not os.path.exists(qmp_sock) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qmp.settimeout(5)
+            qmp.connect(qmp_sock)
+            qmp.recv(4096)
+            qmp.sendall(b'{"execute":"qmp_capabilities"}\n')
+            qmp.recv(4096)
+
+            self.assertTrue(sync_held.wait(timeout=5), "Initial async SYNC never arrived")
+            # Give sync_pause_bh a moment to complete pause_all_vcpus().
+            time.sleep(0.02)
+
+            def qmp_xp():
+                qmp.sendall(
+                    b'{"execute":"human-monitor-command",'
+                    b'"arguments":{"command-line":"xp /1xb 0xa0000"}}\n'
+                )
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = qmp.recv(4096)
+                    self.assertTrue(chunk)
+                    buf += chunk
+
+            qmp_xp()
+            qmp_xp()
+
+            t_peer.join(timeout=5)
+            self.assertEqual(peer_errors, [])
+            self.assertEqual(len(read_timestamps), 2)
+            delta_ns = read_timestamps[1] - read_timestamps[0]
+            self.assertGreaterEqual(
+                delta_ns, 70_000_000,
+                f"Virtual clock stayed paused while waiting in rp_dev_timed_wait_slot: "
+                f"delta_ns={delta_ns}, timestamps={read_timestamps}",
+            )
+        finally:
+            stop_peer.set()
+            if qmp:
+                qmp.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            t_peer.join(timeout=5)
+            for p in (rp_sock, qmp_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+
+    def test_async_sync_early_reply_during_backoff_no_spurious_pause(self):
+        """sync_timer_hit must not pause vCPUs if async sync already completed during rp_say_sync backoff."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-slave")
+
+        rp_sock = self._sock_path(f"rp-earlysync-{time.monotonic_ns()}.sock")
+
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+        rp_srv.settimeout(5)
+
+        next_sync_seen = threading.Event()
+        stop_peer = threading.Event()
+        peer_errors = []
+
+        def peer_thread():
+            conn = None
+            try:
+                conn, _ = rp_srv.accept()
+                conn.settimeout(5)
+                # Shrink peer recv buffer so QEMU TX backs up reliably.
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                self.assertEqual(pkt[0], RP_CMD_HELLO)
+                _send_hello(conn)
+
+                # Wait for sync #1 and reply normally.
+                sync1 = None
+                while sync1 is None:
+                    p = _recv_pkt(conn)
+                    self.assertIsNotNone(p)
+                    if p[0] == RP_CMD_SYNC and not (p[3] & RP_PKT_FLAGS_RESPONSE):
+                        sync1 = p
+                _, _, id1, _, dev1, body1 = sync1
+                conn.sendall(struct.pack(
+                    ">5I", RP_CMD_SYNC, len(body1), id1,
+                    RP_PKT_FLAGS_RESPONSE, dev1,
+                ) + body1)
+
+                # Flood QEMU TX with large DMA reads without reading responses
+                # so rp_say_sync() for id1 + 1 hits EAGAIN and enters rp_write_backoff().
+                for i in range(24):
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_READ, 5000 + i, 0, 1,
+                        addr=0x100000, length=65536, stream_width=65536,
+                    ))
+
+                # Give sync_timer_hit() time to fire (20ms quantum) and enter backoff.
+                time.sleep(0.08)
+
+                # Send an early sync response for id1 + 1 while rp_say_sync() is
+                # still backed off; rp_write_backoff() -> rp_complete_async_sync()
+                # completes the sync and resets async_done = false.
+                id2 = id1 + 1
+                conn.sendall(struct.pack(
+                    ">5I", RP_CMD_SYNC, len(body1), id2,
+                    RP_PKT_FLAGS_RESPONSE, dev1,
+                ) + body1)
+                time.sleep(0.05)
+
+                # Now drain all queued responses and wait for a subsequent sync
+                # with id > id2. If sync_timer_hit() spuriously paused vCPUs,
+                # QEMU_CLOCK_VIRTUAL is frozen and no further sync will arrive.
+                deadline = time.monotonic() + 2.0
+                conn.settimeout(0.5)
+                while time.monotonic() < deadline and not stop_peer.is_set():
+                    try:
+                        p = _recv_pkt(conn)
+                    except socket.timeout:
+                        continue
+                    if p is None:
+                        break
+                    if p[0] == RP_CMD_SYNC and not (p[3] & RP_PKT_FLAGS_RESPONSE):
+                        if p[2] > id2:
+                            next_sync_seen.set()
+                            conn.sendall(struct.pack(
+                                ">5I", RP_CMD_SYNC, len(p[5]), p[2],
+                                RP_PKT_FLAGS_RESPONSE, p[4],
+                            ) + p[5])
+                            break
+            except Exception as exc:
+                if not stop_peer.is_set():
+                    peer_errors.append(exc)
+            finally:
+                if conn:
+                    conn.close()
+                rp_srv.close()
+
+        t_peer = threading.Thread(target=peer_thread, daemon=True)
+        t_peer.start()
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "tcg",
+            "-display", "none", "-nodefaults",
+            "-chardev", f"socket,id=rpc,path={rp_sock}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc,"
+                       "sync=on,sync-quantum=20000000",
+            "-device", "remote-port-memory-slave,rp-adaptor0=rp0,rp-chan0=1",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(
+                next_sync_seen.wait(timeout=3.0),
+                "Next sync never arrived: sync_timer_hit() spuriously paused vCPUs/clock",
+            )
+            self.assertEqual(peer_errors, [])
+        finally:
+            stop_peer.set()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+            t_peer.join(timeout=4)
+            if os.path.exists(rp_sock):
+                os.unlink(rp_sock)
+
+
+    def test_wait_slot_pending_tx_backpressure_does_not_busy_spin(self):
+        """Waiting in rp_dev_timed_wait_slot() with backpressured pending_tx must not busy-spin."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-master")
+
+        rp_sock = self._sock_path(f"rp-waitspin-{time.monotonic_ns()}.sock")
+        qmp_sock = self._sock_path(f"rp-waitspin-qmp-{time.monotonic_ns()}.sock")
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+        rp_srv.settimeout(5)
+
+        mmio_seen = threading.Event()
+        backpressure_done = threading.Event()
+        drain_now = threading.Event()
+        peer_errors = []
+        mmio_req_info = {}
+
+        def peer_thread():
+            conn = None
+            try:
+                conn, _ = rp_srv.accept()
+                conn.settimeout(5)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+                hello = _recv_pkt(conn)
+                self.assertIsNotNone(hello)
+                self.assertEqual(hello[0], RP_CMD_HELLO)
+                _send_hello(conn)
+
+                # Wait for MMIO read request so QEMU enters rp_dev_timed_wait_slot().
+                req = _recv_pkt(conn)
+                self.assertIsNotNone(req)
+                cmd, _, pid, _, dev, body = req
+                self.assertEqual(cmd, RP_CMD_READ)
+                ts, _, addr, alen, _, _, _, _ = _unpack_busaccess_ext(body)
+                mmio_req_info["pid"] = pid
+                mmio_req_info["dev"] = dev
+                mmio_req_info["addr"] = addr
+                mmio_req_info["alen"] = alen
+                mmio_req_info["ts"] = ts
+                mmio_seen.set()
+
+                # Queue a 4 MiB error response into QEMU pending_tx without draining.
+                req_len = 4 * 1024 * 1024
+                conn.sendall(_pack_busaccess_ext(
+                    RP_CMD_READ, 9500, 0, 99,
+                    addr=0x0, length=req_len, stream_width=req_len,
+                ))
+                time.sleep(0.1)
+                backpressure_done.set()
+
+                # Wait until main test finishes measuring CPU, then drain and reply.
+                self.assertTrue(drain_now.wait(timeout=5.0))
+                err_resp = _recv_pkt(conn)
+                self.assertIsNotNone(err_resp)
+                self.assertEqual(err_resp[0], RP_CMD_READ)
+                self.assertEqual(err_resp[2], 9500)
+
+                conn.sendall(_pack_busaccess_ext(
+                    RP_CMD_READ, mmio_req_info["pid"], RP_PKT_FLAGS_RESPONSE,
+                    mmio_req_info["dev"], mmio_req_info["addr"],
+                    mmio_req_info["alen"], ts=mmio_req_info["ts"],
+                    data=struct.pack("<I", 0x12345678),
+                ))
+            except Exception as exc:
+                peer_errors.append(exc)
+            finally:
+                if conn:
+                    conn.close()
+                rp_srv.close()
+
+        def read_proc_cpu_sec(pid):
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+                parts = f.read().rsplit(")", 1)[1].split()
+            utime = int(parts[11])
+            stime = int(parts[12])
+            return (utime + stime) / os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+
+        t_peer = threading.Thread(target=peer_thread, daemon=True)
+        t_peer.start()
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "tcg",
+            "-display", "none", "-nodefaults",
+            "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+            "-chardev", f"socket,id=rpc,path={rp_sock}",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc,sync=off",
+            "-device", "remote-port-memory-master,id=mm0,rp-adaptor0=rp0,"
+                       "rp-chan0=0,map-num=1,map-offset=0xfe000000,"
+                       "map-size=0x1000,relative=true",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        qmp_resp = []
+
+        def qmp_mmio_thread():
+            q = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                q.settimeout(5)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        q.connect(qmp_sock)
+                        break
+                    except OSError:
+                        time.sleep(0.02)
+                q.recv(4096)
+                q.sendall(b'{"execute":"qmp_capabilities"}\n')
+                q.recv(4096)
+                q.sendall(
+                    b'{"execute":"human-monitor-command",'
+                    b'"arguments":{"command-line":"xp /1wx 0xfe000000"}}\n'
+                )
+                qmp_resp.append(q.recv(4096).decode("utf-8", errors="replace"))
+            finally:
+                q.close()
+
+        try:
+            t_qmp = threading.Thread(target=qmp_mmio_thread, daemon=True)
+            t_qmp.start()
+            self.assertTrue(mmio_seen.wait(timeout=5.0))
+            self.assertTrue(backpressure_done.wait(timeout=5.0))
+
+            cpu0 = read_proc_cpu_sec(proc.pid)
+            t0 = time.monotonic()
+            time.sleep(0.4)
+            cpu1 = read_proc_cpu_sec(proc.pid)
+            t1 = time.monotonic()
+            cpu_ratio = (cpu1 - cpu0) / max(t1 - t0, 1e-6)
+            self.assertLess(
+                cpu_ratio, 0.5,
+                f"rp_dev_timed_wait_slot() busy-spun under pending_tx backpressure "
+                f"(cpu_ratio={cpu_ratio:.2f})",
+            )
+
+            drain_now.set()
+            t_qmp.join(timeout=5.0)
+            t_peer.join(timeout=5.0)
+            self.assertEqual(peer_errors, [])
+            self.assertTrue(qmp_resp and "0x12345678" in qmp_resp[0], qmp_resp)
+        finally:
+            drain_now.set()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+            t_peer.join(timeout=4)
+            for p in (rp_sock, qmp_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
+
     def test_pci_remote_cap_drops_overlapping_remote_cap(self):
         """Overlapping remote-to-remote PCI capabilities must be dropped from the exposed cap chain."""
         self.require_device("remote-port")
@@ -9524,6 +10507,381 @@ class RemotePortTest(QemuSystemTest):
         )
         self.assertEqual(caps_seen, [0x40, 0x80, 0xa0])
 
+
+    def test_async_sync_backpressure_does_not_block_qmp(self):
+        """Async sync_timer_hit under socket EAGAIN backpressure must not stall QMP/BQL."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-slave")
+
+        rp_sock = tempfile.mktemp(prefix="rp_sync_bp_", suffix=".sock")
+        qmp_sock = tempfile.mktemp(prefix="rp_sync_bp_qmp_", suffix=".sock")
+
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+        rp_srv.settimeout(5)
+
+        proc = subprocess.Popen(
+            [
+                self.qemu_bin,
+                "-machine", "q35,accel=tcg",
+                "-nographic", "-monitor", "none", "-serial", "none",
+                "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+                "-chardev", f"socket,id=rp0,path={rp_sock},server=off",
+                "-device", "remote-port,id=rp,chrdev-id=rp0,sync=on,sync-quantum=50000000",
+                "-device", "remote-port-memory-slave,rp-adaptor0=rp,rp-chan0=1",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        conn = None
+        qmp_conn = None
+        try:
+            conn, _ = rp_srv.accept()
+            conn.settimeout(5)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            _recv_pkt(conn)
+            _send_hello(conn)
+
+            # Saturate QEMU's TX socket buffer with 16 x 64 KiB DMA reads
+            # without reading responses, so pending_tx is backed up when
+            # sync_timer_hit() fires.
+            for i in range(16):
+                conn.sendall(_pack_busaccess_ext(
+                    RP_CMD_READ, 9500 + i, 0, 1, addr=0x0,
+                    length=65536, stream_width=65536,
+                ))
+
+            # Wait past sync-quantum (50 ms) so sync_timer_hit() fires under EAGAIN.
+            time.sleep(0.2)
+
+            # QMP must stay responsive even while the peer socket is backpressured.
+            qmp_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qmp_conn.settimeout(1.5)
+            qmp_conn.connect(qmp_sock)
+            qmp_f = qmp_conn.makefile("rwb", buffering=0)
+            greeting = json.loads(qmp_f.readline().decode())
+            self.assertIn("QMP", greeting)
+            qmp_f.write(b'{"execute":"qmp_capabilities"}\n')
+            cap_rsp = json.loads(qmp_f.readline().decode())
+            self.assertIn("return", cap_rsp)
+            qmp_f.write(b'{"execute":"query-status"}\n')
+            status_rsp = json.loads(qmp_f.readline().decode())
+            self.assertIn("return", status_rsp)
+
+            # Drain queued DMA responses and verify the queued RP_CMD_SYNC
+            # arrives and completes cleanly once the peer resumes reading.
+            seen_sync = False
+            dma_resps = 0
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and (dma_resps < 16 or not seen_sync):
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                cmd, _, pid, flags, dev, body = pkt
+                if cmd == RP_CMD_READ and (flags & RP_PKT_FLAGS_RESPONSE):
+                    dma_resps += 1
+                elif cmd == RP_CMD_SYNC and not (flags & RP_PKT_FLAGS_RESPONSE):
+                    seen_sync = True
+                    conn.sendall(struct.pack(
+                        ">5I", RP_CMD_SYNC, len(body), pid,
+                        RP_PKT_FLAGS_RESPONSE, dev,
+                    ) + body)
+
+            self.assertEqual(dma_resps, 16)
+            self.assertTrue(seen_sync, "Expected queued RP_CMD_SYNC after draining socket")
+        finally:
+            if qmp_conn:
+                qmp_conn.close()
+            if conn:
+                conn.close()
+            rp_srv.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            for p in (rp_sock, qmp_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_pending_peer_sync_flush_preserves_wire_order_under_backpressure(self):
+        """Flushing pending_peer_syncs in rp_dev_timed_wait_slot must not invert sync response order under EAGAIN."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-master")
+        self.require_device("remote-port-memory-slave")
+
+        rp_sock = tempfile.mktemp(prefix="rp_sync_ord_", suffix=".sock")
+        qtest_sock = tempfile.mktemp(prefix="rp_sync_ord_qt_", suffix=".sock")
+
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+        rp_srv.settimeout(5)
+
+        qt_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        qt_srv.bind(qtest_sock)
+        qt_srv.listen(1)
+        qt_srv.settimeout(5)
+
+        proc = subprocess.Popen(
+            [
+                self.qemu_bin,
+                "-machine", "q35,accel=tcg",
+                "-icount", "shift=0,align=off,sleep=off",
+                "-nographic", "-monitor", "none", "-serial", "none",
+                "-qtest", f"unix:{qtest_sock}",
+                "-chardev", f"socket,id=rp0,path={rp_sock},server=off",
+                "-device", "remote-port,id=rp,chrdev-id=rp0,sync=on,sync-quantum=1000000000",
+                "-device", "remote-port-memory-master,rp-adaptor0=rp,rp-chan0=0,"
+                           "map-num=1,map-offset=0xe0000000,map-size=0x1000",
+                "-device", "remote-port-memory-slave,rp-adaptor0=rp,rp-chan0=1",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        conn = None
+        qt_conn = None
+        sync_resp_ids = []
+        mmio_done = threading.Event()
+        try:
+            qt_conn, _ = qt_srv.accept()
+            qt = _QTestClient(qt_conn)
+            conn, _ = rp_srv.accept()
+            conn.settimeout(5)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            _recv_pkt(conn)
+            _send_hello(conn)
+
+            # Queue 128 future peer syncs so they sit in s->pending_peer_syncs.
+            # Flushing 128 * 28 = 3584 bytes after RP_CMD_READ guarantees EAGAIN
+            # mid-loop when draining the saturated socket in small increments.
+            far_ts = 10**12
+            init_syncs = 128
+            for sid in range(1, init_syncs + 1):
+                conn.sendall(struct.pack(">5IQ", RP_CMD_SYNC, 8, sid, 0, 0, far_ts))
+            time.sleep(0.1)
+
+            # Saturate QEMU's TX socket buffer and pending_tx with 12 x 64 KiB DMA reads.
+            num_dma = 12
+            for i in range(num_dma):
+                conn.sendall(_pack_busaccess_ext(
+                    RP_CMD_READ, 9600 + i, 0, 1, addr=0x0,
+                    length=65536, stream_width=65536,
+                ))
+            time.sleep(0.15)
+
+            def do_mmio():
+                qt.readl(0xe0000000)
+                mmio_done.set()
+
+            mmio_th = threading.Thread(target=do_mmio, daemon=True)
+            mmio_th.start()
+            time.sleep(0.05)
+
+            # Trickle-read in 512-byte steps while periodically sending new syncs
+            # (ids 1001..1040). As soon as pending_tx drains RP_CMD_READ into the
+            # kernel socket buffer, QEMU enters rp_flush_pending_peer_syncs_locked()
+            # and hits EAGAIN mid-flush; with blocking rp_write(), rp_write_backoff()
+            # re-enters rp_process() -> rp_cmd_sync() and emits id >= 1001 ahead of
+            # remaining queued syncs (<= 128).
+            raw_buf = bytearray()
+            next_late_id = 1001
+            late_sent = 0
+            total_dma_bytes = num_dma * (56 + 65536)
+            drained = 0
+            while drained < total_dma_bytes:
+                chunk = conn.recv(min(1024, total_dma_bytes - drained))
+                self.assertTrue(chunk)
+                raw_buf.extend(chunk)
+                drained += len(chunk)
+                if drained >= total_dma_bytes - 256 * 1024 and late_sent < 40 and (drained % 4096) < 1024:
+                    conn.sendall(struct.pack(">5IQ", RP_CMD_SYNC, 8, next_late_id, 0, 0, far_ts))
+                    next_late_id += 1
+                    late_sent += 1
+                    time.sleep(0.005)
+
+            # Parse buffered DMA packets, then drain remaining sync/MMIO packets.
+            def pop_pkt():
+                while len(raw_buf) < 20:
+                    data = conn.recv(4096)
+                    if not data:
+                        return None
+                    raw_buf.extend(data)
+                cmd, plen, pid, flags, dev = struct.unpack(">5I", raw_buf[:20])
+                while len(raw_buf) < 20 + plen:
+                    data = conn.recv(4096)
+                    if not data:
+                        return None
+                    raw_buf.extend(data)
+                body = bytes(raw_buf[20:20 + plen])
+                del raw_buf[:20 + plen]
+                return cmd, plen, pid, flags, dev, body
+
+            expected_syncs = init_syncs + late_sent
+            mmio_replied = False
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and (len(sync_resp_ids) < expected_syncs or not mmio_replied):
+                pkt = pop_pkt()
+                self.assertIsNotNone(pkt)
+                cmd, _, pid, flags, dev, body = pkt
+                if cmd == RP_CMD_READ and dev == 0 and not (flags & RP_PKT_FLAGS_RESPONSE):
+                    ts, _, addr, alen, _, _, _, _ = _unpack_busaccess_ext(body)
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_READ, pid, RP_PKT_FLAGS_RESPONSE, dev,
+                        addr, alen, ts=ts, data=struct.pack("<I", 0x12345678),
+                    ))
+                    mmio_replied = True
+                elif cmd == RP_CMD_SYNC and (flags & RP_PKT_FLAGS_RESPONSE):
+                    sync_resp_ids.append(pid)
+
+            self.assertTrue(mmio_done.wait(timeout=4.0))
+            expected_order = list(range(1, init_syncs + 1)) + list(range(1001, 1001 + late_sent))
+            self.assertEqual(sync_resp_ids, expected_order)
+        finally:
+            if qt_conn:
+                qt_conn.close()
+            if conn:
+                conn.close()
+            qt_srv.close()
+            rp_srv.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            for p in (rp_sock, qtest_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+
+    def test_icount_peer_sync_timer_backpressure_does_not_block_qmp(self):
+        """rp_peer_sync_timer_cb under socket EAGAIN backpressure must not stall QMP/BQL."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-slave")
+
+        rp_sock = tempfile.mktemp(prefix="rp_peersync_bp_", suffix=".sock")
+        qmp_sock = tempfile.mktemp(prefix="rp_peersync_bp_qmp_", suffix=".sock")
+
+        rp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rp_srv.bind(rp_sock)
+        rp_srv.listen(1)
+        rp_srv.settimeout(5)
+
+        proc = subprocess.Popen(
+            [
+                self.qemu_bin,
+                "-machine", "q35,accel=tcg",
+                "-icount", "shift=4", "-S",
+                "-nographic", "-monitor", "none", "-serial", "none",
+                "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+                "-chardev", f"socket,id=rp0,path={rp_sock},server=off",
+                "-device", "remote-port,id=rp,chrdev-id=rp0,sync=off,sync-quantum=1000000",
+                "-device", "remote-port-memory-slave,rp-adaptor0=rp,rp-chan0=1",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        conn = None
+        qmp_conn = None
+        try:
+            conn, _ = rp_srv.accept()
+            conn.settimeout(5)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            _recv_pkt(conn)
+            _send_hello(conn)
+
+            # While paused (-S, vmclk == 0), schedule a future peer sync timer
+            # so rp_peer_sync_timer_cb() will fire once virtual clock advances.
+            target_ts = 5_000_000
+            conn.sendall(_pack_sync(2051, 0, 0, target_ts))
+
+            # Saturate QEMU's TX socket buffer and pending_tx with 16 x 64 KiB
+            # DMA reads without reading responses.
+            for i in range(16):
+                conn.sendall(_pack_busaccess_ext(
+                    RP_CMD_READ, 9700 + i, 0, 1, addr=0x0,
+                    length=65536, stream_width=65536,
+                ))
+            time.sleep(0.15)
+
+            # Connect QMP and resume VM so virtual clock advances past target_ts
+            # and fires rp_peer_sync_timer_cb() under EAGAIN backpressure.
+            for _ in range(100):
+                if os.path.exists(qmp_sock):
+                    break
+                time.sleep(0.05)
+            qmp_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qmp_conn.settimeout(1.5)
+            qmp_conn.connect(qmp_sock)
+            qmp_f = qmp_conn.makefile("rwb", buffering=0)
+            greeting = json.loads(qmp_f.readline().decode())
+            self.assertIn("QMP", greeting)
+            qmp_f.write(b'{"execute":"qmp_capabilities"}\n')
+            cap_rsp = json.loads(qmp_f.readline().decode())
+            self.assertIn("return", cap_rsp)
+            qmp_f.write(b'{"execute":"cont"}\n')
+            cont_rsp = None
+            for _ in range(4):
+                msg = json.loads(qmp_f.readline().decode())
+                if "return" in msg:
+                    cont_rsp = msg
+                    break
+            self.assertIsNotNone(cont_rsp)
+
+            # Wait for virtual clock to cross target_ts and fire rp_peer_sync_timer_cb().
+            time.sleep(0.25)
+
+            # QMP must stay responsive even while the peer socket is backpressured.
+            qmp_f.write(b'{"execute":"query-status"}\n')
+            status_rsp = None
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                line = qmp_f.readline().decode()
+                self.assertTrue(line, "QMP closed unexpectedly")
+                msg = json.loads(line)
+                if "return" in msg:
+                    status_rsp = msg
+                    break
+            self.assertIsNotNone(status_rsp, "QMP query-status timed out while peer socket backpressured")
+
+            # Drain queued DMA responses and verify the queued RP_CMD_SYNC
+            # response arrives cleanly once the peer resumes reading.
+            seen_sync_rsp = False
+            dma_resps = 0
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and (dma_resps < 16 or not seen_sync_rsp):
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                cmd, _, pid, flags, dev, body = pkt
+                if cmd == RP_CMD_READ and (flags & RP_PKT_FLAGS_RESPONSE):
+                    dma_resps += 1
+                elif cmd == RP_CMD_SYNC and (flags & RP_PKT_FLAGS_RESPONSE) and pid == 2051:
+                    seen_sync_rsp = True
+                    rsp_ts = struct.unpack(">Q", body[:8])[0]
+                    self.assertGreaterEqual(rsp_ts, target_ts)
+
+            self.assertEqual(dma_resps, 16)
+            self.assertTrue(seen_sync_rsp, "Expected queued RP_CMD_SYNC response after draining socket")
+        finally:
+            if qmp_conn:
+                qmp_conn.close()
+            if conn:
+                conn.close()
+            rp_srv.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            for p in (rp_sock, qmp_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
 
 if __name__ == "__main__":
     QemuSystemTest.main()

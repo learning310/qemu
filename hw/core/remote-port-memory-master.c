@@ -187,7 +187,9 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
      * This has some room for optimization but for now we use the big hammer
      * and drain the entire qeueue.
      */
-    rp_process(rp);
+    if (rp_has_work(rp)) {
+        rp_process(rp);
+    }
 
     /* Reads are sync-points, roll the sync timer.  */
     rp_restart_sync_timer(rp);

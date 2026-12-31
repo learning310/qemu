@@ -23,6 +23,8 @@ void cpu_timers_init(void);
 void cpu_enable_ticks(void);
 /* Caller must hold BQL */
 void cpu_disable_ticks(void);
+/* Caller must hold BQL */
+bool cpu_ticks_enabled(void);
 
 /*
  * return the time elapsed in VM between vm_start and vm_stop.

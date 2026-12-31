@@ -19,7 +19,7 @@
 #include "qemu/event_notifier.h"
 #include "qemu/queue.h"
 #include "qemu/timer.h"
-#include "hw/core/ptimer.h"
+#include "system/runstate.h"
 
 #define TYPE_REMOTE_PORT_DEVICE "remote-port-device"
 
@@ -68,6 +68,7 @@ typedef struct RemotePortDeviceClass {
 
 typedef struct RemotePortRespSlot {
             RemotePortDynPkt rsp;
+            QemuCond cond;
             uint32_t id;
             bool used;
             bool valid;
@@ -121,26 +122,39 @@ struct RemotePort {
     int64_t min_clk;
 
     struct {
-        ptimer_state *ptimer;
+        QEMUTimer *timer;
+        QEMUBH *pause_bh;
+        QemuCond cond;
+        int64_t last_sync_ns;
         bool in_flight;
+        bool async_in_flight;
+        bool async_done;
+        bool barrier_paused;
+        bool pause_pending;
         bool aborted;
         uint32_t id;
         uint64_t quantum;
     } sync;
+
+    VMChangeStateEntry *vm_state_entry;
 
     QTAILQ_HEAD(, RemotePortPendingSync) pending_peer_syncs;
     unsigned int pending_peer_sync_count;
     unsigned int wait_depth;
 
     QemuMutex rsp_mutex;
-    QemuCond progress_cond;
+    QemuCond hello_cond;
+    QemuCond *rx_wait_cond;
 
 #define RX_QUEUE_SIZE 1024
     struct {
         /* This array must be sized minimum 2 and always a power of 2.  */
         RemotePortDynPkt pkt[RX_QUEUE_SIZE];
         bool inuse[RX_QUEUE_SIZE];
+        QemuMutex consume_mutex;
+        QemuMutex space_mutex;
         QemuCond space_cond;
+        bool producer_waiting;
         unsigned int wpos;
         unsigned int rpos;
         unsigned int in_flight;
@@ -194,6 +208,12 @@ void rp_process(RemotePort *s);
 
 ssize_t rp_write(RemotePort *s, const void *buf, size_t count);
 ssize_t rp_writev(RemotePort *s, const struct iovec *iov, size_t niov);
+
+static inline bool rp_has_work(RemotePort *s)
+{
+    return qatomic_load_acquire(&s->rx_queue.wpos) !=
+           qatomic_load_acquire(&s->rx_queue.rpos);
+}
 
 struct rp_peer_state *rp_get_peer(RemotePort *s);
 

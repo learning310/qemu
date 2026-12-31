@@ -135,6 +135,11 @@ void cpu_disable_ticks(void)
                          &timers_state.vm_clock_lock);
 }
 
+bool cpu_ticks_enabled(void)
+{
+    return timers_state.cpu_ticks_enabled != 0;
+}
+
 static bool icount_state_needed(void *opaque)
 {
     return icount_enabled();

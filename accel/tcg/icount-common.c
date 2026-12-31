@@ -172,8 +172,8 @@ static void icount_adjust(void)
     int64_t cur_icount;
     int64_t delta;
 
-    /* If the VM is not running, then do nothing.  */
-    if (!runstate_is_running()) {
+    /* If the VM is not running or CPU ticks are disabled, then do nothing.  */
+    if (!runstate_is_running() || !timers_state.cpu_ticks_enabled) {
         return;
     }
 
@@ -248,7 +248,7 @@ static void icount_warp_rt(void)
 
     seqlock_write_lock(&timers_state.vm_clock_seqlock,
                        &timers_state.vm_clock_lock);
-    if (runstate_is_running()) {
+    if (runstate_is_running() && timers_state.cpu_ticks_enabled) {
         int64_t clock = REPLAY_CLOCK_LOCKED(REPLAY_CLOCK_VIRTUAL_RT,
                                             cpu_get_clock_locked());
         int64_t warp_delta;
@@ -297,10 +297,12 @@ void icount_start_warp_timer(void)
     assert(icount_enabled());
 
     /*
-     * Nothing to do if the VM is stopped: QEMU_CLOCK_VIRTUAL timers
-     * do not fire, so computing the deadline does not make sense.
+     * Nothing to do if the VM is stopped or virtual ticks are temporarily
+     * paused (e.g., during a Remote Port quantum sync barrier):
+     * QEMU_CLOCK_VIRTUAL timers do not fire, so computing or warping the
+     * deadline does not make sense.
      */
-    if (!runstate_is_running()) {
+    if (!runstate_is_running() || !timers_state.cpu_ticks_enabled) {
         return;
     }
 
@@ -397,10 +399,12 @@ void icount_account_warp_timer(void)
     }
 
     /*
-     * Nothing to do if the VM is stopped: QEMU_CLOCK_VIRTUAL timers
-     * do not fire, so computing the deadline does not make sense.
+     * Nothing to do if the VM is stopped or virtual ticks are temporarily
+     * paused (e.g., during a Remote Port quantum sync barrier):
+     * QEMU_CLOCK_VIRTUAL timers do not fire, so computing or warping the
+     * deadline does not make sense.
      */
-    if (!runstate_is_running()) {
+    if (!runstate_is_running() || !timers_state.cpu_ticks_enabled) {
         return;
     }
 
