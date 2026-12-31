@@ -91,9 +91,12 @@ RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id)
 {
     RemotePortRespSlot *slot = NULL;
 
-    for (unsigned int i = 0; i < ARRAY_SIZE(s->dev_state[dev].rsp_queue); i++) {
-        if (!s->dev_state[dev].rsp_queue[i].used) {
-            slot = &s->dev_state[dev].rsp_queue[i];
+    if (!s->dev_state[dev]) {
+        s->dev_state[dev] = g_new0(RemotePortDevState, 1);
+    }
+    for (unsigned int i = 0; i < ARRAY_SIZE(s->dev_state[dev]->rsp_queue); i++) {
+        if (!s->dev_state[dev]->rsp_queue[i].used) {
+            slot = &s->dev_state[dev]->rsp_queue[i];
             break;
         }
     }
@@ -334,7 +337,12 @@ static void test_def_attr_ext_base_write(void)
     g_assert_cmpmem(data, 4, expected, 4);
 
     active_peer = NULL;
-    g_free(rp->dev_state[0].rsp_queue[0].rsp.pkt);
+    active_slot = NULL;
+    if (rp->dev_state[0]) {
+        g_free(rp->dev_state[0]->rsp_queue[0].rsp.pkt);
+        g_free(rp->dev_state[0]);
+        rp->dev_state[0] = NULL;
+    }
     object_unref(rp_obj);
 }
 
@@ -441,8 +449,43 @@ static void test_read_resp_invalid_data_offset_returns_error(void)
     active_peer = NULL;
 
     g_assert_cmpint(ret, ==, MEMTX_ERROR);
-    g_free(rp->dev_state[0].rsp_queue[0].rsp.pkt);
+    active_slot = NULL;
+    if (rp->dev_state[0]) {
+        g_free(rp->dev_state[0]->rsp_queue[0].rsp.pkt);
+        g_free(rp->dev_state[0]);
+        rp->dev_state[0] = NULL;
+    }
     object_unref(rp_obj);
+}
+
+static void test_dpkt_shrink_explicit(void)
+{
+    RemotePortDynPkt dpkt = {0};
+
+    /* Small dpkt stays untouched. */
+    rp_dpkt_alloc(&dpkt, 1024);
+    g_assert_cmpuint(dpkt.size, ==, 1024);
+    rp_dpkt_shrink(&dpkt);
+    g_assert_cmpuint(dpkt.size, ==, 1024);
+
+    /* Oversized dpkt shrinks down to the 4 KiB baseline. */
+    rp_dpkt_alloc(&dpkt, 256 * 1024);
+    g_assert_cmpuint(dpkt.size, ==, 256 * 1024);
+    rp_dpkt_shrink(&dpkt);
+    g_assert_cmpuint(dpkt.size, ==, 4 * 1024);
+
+    rp_dpkt_free(&dpkt);
+
+    /* rp_dpkt_reserve() grows without zero-filling payload and keeps header valid. */
+    rp_dpkt_reserve(&dpkt, 16);
+    g_assert_cmpuint(dpkt.size, >=, sizeof(*dpkt.pkt));
+    g_assert_false(rp_dpkt_is_valid(&dpkt));
+    rp_dpkt_reserve(&dpkt, 128 * 1024);
+    g_assert_cmpuint(dpkt.size, ==, 128 * 1024);
+    rp_dpkt_shrink(&dpkt);
+    g_assert_cmpuint(dpkt.size, ==, 4 * 1024);
+
+    rp_dpkt_free(&dpkt);
 }
 
 
@@ -562,7 +605,11 @@ static void test_gpio_sync_failed_resp_does_not_cache(void)
     g_assert_cmpuint(tx_calls, ==, 2);
 
     DEVICE_GET_CLASS(gpio_obj)->unrealize(DEVICE(gpio_obj));
-    rp_dpkt_free(&rp->dev_state[2].rsp_queue[0].rsp);
+    if (rp->dev_state[2]) {
+        rp_dpkt_free(&rp->dev_state[2]->rsp_queue[0].rsp);
+        g_free(rp->dev_state[2]);
+        rp->dev_state[2] = NULL;
+    }
     active_slot = NULL;
     object_unref(gpio_obj);
     object_unparent(rp_obj);
@@ -634,8 +681,12 @@ static void test_gpio_sync_reentrant_and_reset_do_not_overwrite_cache(void)
     g_assert_cmpuint(tx_calls, ==, 5);
 
     DEVICE_GET_CLASS(gpio_obj)->unrealize(DEVICE(gpio_obj));
-    for (unsigned int i = 0; i < ARRAY_SIZE(rp->dev_state[3].rsp_queue); i++) {
-        rp_dpkt_free(&rp->dev_state[3].rsp_queue[i].rsp);
+    if (rp->dev_state[3]) {
+        for (unsigned int i = 0; i < ARRAY_SIZE(rp->dev_state[3]->rsp_queue); i++) {
+            rp_dpkt_free(&rp->dev_state[3]->rsp_queue[i].rsp);
+        }
+        g_free(rp->dev_state[3]);
+        rp->dev_state[3] = NULL;
     }
     active_slot = NULL;
     reentrant_gpio_obj = NULL;
@@ -1037,6 +1088,24 @@ static void test_gpio_no_posted_send_on_hello_clear_after_unlock(void)
     object_unref(rp_obj);
 }
 
+static void test_proto_dpkt_is_valid_min_hdr_size(void)
+{
+    RemotePortDynPkt dpkt = {0};
+
+    rp_dpkt_alloc(&dpkt, sizeof(struct rp_pkt));
+    dpkt.pkt->hdr.len = 16;
+    g_assert_true(rp_dpkt_is_valid(&dpkt));
+
+    /* A buffer smaller than struct rp_pkt_hdr must be treated as invalid. */
+    dpkt.size = sizeof(struct rp_pkt_hdr) - 1;
+    g_assert_false(rp_dpkt_is_valid(&dpkt));
+
+    dpkt.size = sizeof(struct rp_pkt_hdr);
+    g_assert_true(rp_dpkt_is_valid(&dpkt));
+
+    rp_dpkt_free(&dpkt);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1057,6 +1126,10 @@ int main(int argc, char **argv)
                     test_zero_len_invalid_data_offset);
     g_test_add_func("/remote-port/proto/dpkt-shrink-after-large-alloc",
                     test_dpkt_shrink_after_large_alloc);
+    g_test_add_func("/remote-port/proto/dpkt-shrink-explicit",
+                    test_dpkt_shrink_explicit);
+    g_test_add_func("/remote-port/proto/dpkt-is-valid-min-hdr-size",
+                    test_proto_dpkt_is_valid_min_hdr_size);
     g_test_add_func("/remote-port/proto/cmd-to-string-out-of-range",
                     test_cmd_to_string_out_of_range);
     g_test_add_func("/remote-port/gpio/unrealize-deasserts-outputs",

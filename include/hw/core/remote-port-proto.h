@@ -502,11 +502,20 @@ typedef struct RemotePortDynPkt {
     size_t size;
 } RemotePortDynPkt;
 
+#define RP_DPKT_SHRINK_THRESHOLD (64 * 1024)
+
 /*
- * Make sure dpkt is allocated and has enough room.
+ * Make sure dpkt is allocated and has enough room (zero-filling newly
+ * allocated bytes).
  */
 
 void rp_dpkt_alloc(RemotePortDynPkt *dpkt, size_t size);
+
+/*
+ * Make sure dpkt has at least @size bytes without zero-filling newly grown
+ * payload capacity (only initializes the header when allocating from empty).
+ */
+void rp_dpkt_reserve(RemotePortDynPkt *dpkt, size_t size);
 
 void rp_dpkt_swap(RemotePortDynPkt *a, RemotePortDynPkt *b);
 
@@ -521,6 +530,8 @@ bool rp_dpkt_is_valid(RemotePortDynPkt *dpkt);
  */
 
 void rp_dpkt_invalidate(RemotePortDynPkt *dpkt);
+
+void rp_dpkt_shrink(RemotePortDynPkt *dpkt);
 
 void rp_dpkt_free(RemotePortDynPkt *dpkt);
 

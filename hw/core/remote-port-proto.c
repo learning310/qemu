@@ -425,8 +425,7 @@ void rp_process_caps(struct rp_peer_state *peer,
 }
 
 
-#define RP_DPKT_SHRINK_THRESHOLD (64 * 1024)
-#define RP_DPKT_SHRINK_TARGET    (sizeof(struct rp_pkt) + 1024)
+#define RP_DPKT_SHRINK_TARGET    (4 * 1024)
 
 void rp_dpkt_alloc(RemotePortDynPkt *dpkt, size_t size)
 {
@@ -441,6 +440,20 @@ void rp_dpkt_alloc(RemotePortDynPkt *dpkt, size_t size)
         size_t new_size = MAX(size, sizeof(*dpkt->pkt));
         dpkt->pkt = g_realloc(dpkt->pkt, new_size);
         dpkt->size = new_size;
+    }
+}
+
+void rp_dpkt_reserve(RemotePortDynPkt *dpkt, size_t size)
+{
+    size = MAX(size, sizeof(*dpkt->pkt));
+    if (dpkt->size < size) {
+        bool was_empty = (dpkt->size == 0);
+
+        dpkt->pkt = g_realloc(dpkt->pkt, size);
+        if (was_empty) {
+            memset(dpkt->pkt, 0, sizeof(*dpkt->pkt));
+        }
+        dpkt->size = size;
     }
 }
 
@@ -459,17 +472,22 @@ void rp_dpkt_swap(RemotePortDynPkt *a, RemotePortDynPkt *b)
 
 bool rp_dpkt_is_valid(RemotePortDynPkt *dpkt)
 {
-    return dpkt->size > 0 && dpkt->pkt->hdr.len;
+    return dpkt->size >= sizeof(struct rp_pkt_hdr) && dpkt->pkt->hdr.len;
+}
+
+void rp_dpkt_shrink(RemotePortDynPkt *dpkt)
+{
+    if (dpkt->size > RP_DPKT_SHRINK_THRESHOLD) {
+        dpkt->pkt = g_realloc(dpkt->pkt, RP_DPKT_SHRINK_TARGET);
+        dpkt->size = RP_DPKT_SHRINK_TARGET;
+    }
 }
 
 void rp_dpkt_invalidate(RemotePortDynPkt *dpkt)
 {
     assert(rp_dpkt_is_valid(dpkt));
     dpkt->pkt->hdr.len = 0;
-    if (dpkt->size > RP_DPKT_SHRINK_THRESHOLD) {
-        dpkt->pkt = g_realloc(dpkt->pkt, RP_DPKT_SHRINK_TARGET);
-        dpkt->size = RP_DPKT_SHRINK_TARGET;
-    }
+    rp_dpkt_shrink(dpkt);
 }
 
 void rp_dpkt_free(RemotePortDynPkt *dpkt)

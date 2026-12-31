@@ -66,13 +66,25 @@ typedef struct RemotePortDeviceClass {
 #define TYPE_REMOTE_PORT "remote-port"
 #define REMOTE_PORT(obj) OBJECT_CHECK(RemotePort, (obj), TYPE_REMOTE_PORT)
 
+#define REMOTE_PORT_MAX_DEVS 1024
+#define RP_MAX_OUTSTANDING_TRANSACTIONS 32
+#define RP_MAX_PENDING_PEER_SYNCS 64
+#define RP_RX_BUF_SIZE (64 * 1024)
+#define RP_RX_POOL_SIZE 4
+#define RP_RX_POOL_MAX_BUF (4 * 1024 * 1024)
+#define RP_RX_POOL_IDLE_PKTS 64
+
 typedef struct RemotePortRespSlot {
-            RemotePortDynPkt rsp;
-            QemuCond cond;
-            uint32_t id;
-            bool used;
-            bool valid;
+    RemotePortDynPkt rsp;
+    QemuCond cond;
+    uint32_t id;
+    bool used;
+    bool valid;
 } RemotePortRespSlot;
+
+typedef struct RemotePortDevState {
+    RemotePortRespSlot rsp_queue[RP_MAX_OUTSTANDING_TRANSACTIONS];
+} RemotePortDevState;
 
 typedef struct RemotePortPendingSync {
     RemotePort *rp;
@@ -110,7 +122,6 @@ struct RemotePort {
     } pending_tx;
 
     /* Buffered stream reader for rp_protocol_thread().  */
-#define RP_RX_BUF_SIZE (64 * 1024)
     struct {
         uint8_t *buf;
         size_t pos;
@@ -162,6 +173,14 @@ struct RemotePort {
         uint64_t session_gen;
     } rx_queue;
 
+    /* Bounded cache of oversized RX dpkt buffers to avoid mmap/munmap churn. */
+    struct {
+        QemuMutex lock;
+        RemotePortDynPkt buf[RP_RX_POOL_SIZE];
+        unsigned int count;
+        unsigned int small_streak;
+    } rx_pool;
+
     /*
      * rspqueue holds received responses from the remote side.
      * Only one for the moment but it might grow.
@@ -174,12 +193,7 @@ struct RemotePort {
     uint32_t current_id;
     bool reset_done;
 
-#define REMOTE_PORT_MAX_DEVS 1024
-#define RP_MAX_OUTSTANDING_TRANSACTIONS 32
-#define RP_MAX_PENDING_PEER_SYNCS 64
-    struct {
-        RemotePortRespSlot rsp_queue[RP_MAX_OUTSTANDING_TRANSACTIONS];
-    } dev_state[REMOTE_PORT_MAX_DEVS];
+    RemotePortDevState *dev_state[REMOTE_PORT_MAX_DEVS];
 
     RemotePortDevice *devs[REMOTE_PORT_MAX_DEVS];
 };
@@ -224,6 +238,8 @@ static inline void rp_resp_slot_done(RemotePort *s,
 {
     if (rp_dpkt_is_valid(&rsp_slot->rsp)) {
         rp_dpkt_invalidate(&rsp_slot->rsp);
+    } else {
+        rp_dpkt_shrink(&rsp_slot->rsp);
     }
     rsp_slot->id = ~0;
     rsp_slot->used = false;

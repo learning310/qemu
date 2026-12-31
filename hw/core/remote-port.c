@@ -224,6 +224,31 @@ void rp_restart_sync_timer(RemotePort *s)
     qatomic_set(&s->sync.last_sync_ns, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
+static RemotePortDevState *rp_dev_state_new(void)
+{
+    RemotePortDevState *ds = g_new0(RemotePortDevState, 1);
+    int i;
+
+    for (i = 0; i < RP_MAX_OUTSTANDING_TRANSACTIONS; i++) {
+        qemu_cond_init(&ds->rsp_queue[i].cond);
+    }
+    return ds;
+}
+
+static void rp_dev_state_free(RemotePortDevState *ds)
+{
+    int i;
+
+    if (!ds) {
+        return;
+    }
+    for (i = 0; i < RP_MAX_OUTSTANDING_TRANSACTIONS; i++) {
+        rp_dpkt_free(&ds->rsp_queue[i].rsp);
+        qemu_cond_destroy(&ds->rsp_queue[i].cond);
+    }
+    g_free(ds);
+}
+
 bool rp_register_dev(RemotePort *s, RemotePortDevice *dev, uint32_t chan,
                      Error **errp)
 {
@@ -233,7 +258,6 @@ bool rp_register_dev(RemotePort *s, RemotePortDevice *dev, uint32_t chan,
         return false;
     }
 
-    /* Skip if device registered via 'remote-port-dev%d' property */
     if (s->devs[chan] == dev) {
         return true;
     }
@@ -243,7 +267,11 @@ bool rp_register_dev(RemotePort *s, RemotePortDevice *dev, uint32_t chan,
         return false;
     }
 
-    qatomic_set(&s->devs[chan], dev);
+    if (!s->dev_state[chan]) {
+        RemotePortDevState *ds = rp_dev_state_new();
+        qatomic_store_release(&s->dev_state[chan], ds);
+    }
+    qatomic_store_release(&s->devs[chan], dev);
     return true;
 }
 
@@ -287,9 +315,14 @@ static void rp_wake_all_waiters_locked(RemotePort *s)
         qemu_cond_broadcast(s->rx_wait_cond);
     }
     for (i = 0; i < REMOTE_PORT_MAX_DEVS; i++) {
+        RemotePortDevState *ds = qatomic_load_acquire(&s->dev_state[i]);
+
+        if (!ds) {
+            continue;
+        }
         for (t = 0; t < RP_MAX_OUTSTANDING_TRANSACTIONS; t++) {
-            if (s->dev_state[i].rsp_queue[t].used) {
-                qemu_cond_broadcast(&s->dev_state[i].rsp_queue[t].cond);
+            if (ds->rsp_queue[t].used) {
+                qemu_cond_broadcast(&ds->rsp_queue[t].cond);
             }
         }
     }
@@ -307,6 +340,104 @@ static void rp_wake_rx_waiter(RemotePort *s)
         }
         qemu_mutex_unlock(&s->rsp_mutex);
     }
+}
+
+static void rp_rx_pool_drain(RemotePort *s)
+{
+    unsigned int i;
+
+    qemu_mutex_lock(&s->rx_pool.lock);
+    for (i = 0; i < s->rx_pool.count; i++) {
+        rp_dpkt_free(&s->rx_pool.buf[i]);
+    }
+    qatomic_set(&s->rx_pool.count, 0);
+    s->rx_pool.small_streak = 0;
+    qemu_mutex_unlock(&s->rx_pool.lock);
+}
+
+static bool rp_rx_pool_take(RemotePort *s, size_t need, RemotePortDynPkt *out)
+{
+    unsigned int i;
+    unsigned int best = UINT_MAX;
+
+    if (need > RP_RX_POOL_MAX_BUF || !qatomic_read(&s->rx_pool.count)) {
+        return false;
+    }
+
+    qemu_mutex_lock(&s->rx_pool.lock);
+    for (i = 0; i < s->rx_pool.count; i++) {
+        if (s->rx_pool.buf[i].size >= need &&
+            (best == UINT_MAX ||
+             s->rx_pool.buf[i].size < s->rx_pool.buf[best].size)) {
+            best = i;
+        }
+    }
+    if (best != UINT_MAX) {
+        *out = s->rx_pool.buf[best];
+        qatomic_set(&s->rx_pool.count, s->rx_pool.count - 1);
+        s->rx_pool.buf[best] = s->rx_pool.buf[s->rx_pool.count];
+        s->rx_pool.buf[s->rx_pool.count].pkt = NULL;
+        s->rx_pool.buf[s->rx_pool.count].size = 0;
+        s->rx_pool.small_streak = 0;
+        qemu_mutex_unlock(&s->rx_pool.lock);
+        return true;
+    }
+    qemu_mutex_unlock(&s->rx_pool.lock);
+    return false;
+}
+
+static void rp_rx_pool_put_or_shrink(RemotePort *s, RemotePortDynPkt *dpkt)
+{
+    if (dpkt->size <= RP_DPKT_SHRINK_THRESHOLD) {
+        if (unlikely(qatomic_read(&s->rx_pool.count) > 0)) {
+            unsigned int i;
+
+            qemu_mutex_lock(&s->rx_pool.lock);
+            if (s->rx_pool.count > 0 &&
+                ++s->rx_pool.small_streak >= RP_RX_POOL_IDLE_PKTS) {
+                for (i = 0; i < s->rx_pool.count; i++) {
+                    rp_dpkt_free(&s->rx_pool.buf[i]);
+                }
+                qatomic_set(&s->rx_pool.count, 0);
+                s->rx_pool.small_streak = 0;
+            }
+            qemu_mutex_unlock(&s->rx_pool.lock);
+        }
+        return;
+    }
+
+    if (dpkt->size <= RP_RX_POOL_MAX_BUF) {
+        qemu_mutex_lock(&s->rx_pool.lock);
+        s->rx_pool.small_streak = 0;
+        if (s->rx_pool.count < RP_RX_POOL_SIZE) {
+            s->rx_pool.buf[s->rx_pool.count] = *dpkt;
+            qatomic_set(&s->rx_pool.count, s->rx_pool.count + 1);
+            dpkt->pkt = NULL;
+            dpkt->size = 0;
+            qemu_mutex_unlock(&s->rx_pool.lock);
+            return;
+        } else {
+            unsigned int smallest = 0;
+            unsigned int i;
+
+            for (i = 1; i < s->rx_pool.count; i++) {
+                if (s->rx_pool.buf[i].size < s->rx_pool.buf[smallest].size) {
+                    smallest = i;
+                }
+            }
+            if (s->rx_pool.buf[smallest].size < dpkt->size) {
+                rp_dpkt_free(&s->rx_pool.buf[smallest]);
+                s->rx_pool.buf[smallest] = *dpkt;
+                dpkt->pkt = NULL;
+                dpkt->size = 0;
+                qemu_mutex_unlock(&s->rx_pool.lock);
+                return;
+            }
+        }
+        qemu_mutex_unlock(&s->rx_pool.lock);
+    }
+
+    rp_dpkt_shrink(dpkt);
 }
 
 static void rp_disconnect_bh(void *opaque)
@@ -349,6 +480,10 @@ static void rp_disconnect_bh(void *opaque)
             qatomic_store_release(&s->rx_queue.in_flight, 0);
             s->rx_queue.session_gen++;
             memset(s->rx_queue.inuse, 0, sizeof(s->rx_queue.inuse));
+            for (unsigned int i = 0; i < ARRAY_SIZE(s->rx_queue.pkt); i++) {
+                rp_dpkt_shrink(&s->rx_queue.pkt[i]);
+            }
+            rp_rx_pool_drain(s);
             if (rp_dpkt_is_valid(&s->rspqueue)) {
                 rp_dpkt_invalidate(&s->rspqueue);
             }
@@ -1020,21 +1155,26 @@ static ssize_t rp_try_write(RemotePort *s, const void *buf, size_t count)
 /* Response handling.  Caller must hold s->rsp_mutex.  */
 RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id)
 {
+    RemotePortDevState *ds;
     int i;
 
     if (dev >= ARRAY_SIZE(s->devs) || !qatomic_read(&s->devs[dev])) {
         return NULL;
     }
 
+    ds = qatomic_load_acquire(&s->dev_state[dev]);
+    if (!ds) {
+        return NULL;
+    }
+
     /* Find a free slot.  */
-    for (i = 0; i < ARRAY_SIZE(s->dev_state[dev].rsp_queue); i++) {
-        if (s->dev_state[dev].rsp_queue[i].used == false) {
+    for (i = 0; i < ARRAY_SIZE(ds->rsp_queue); i++) {
+        if (ds->rsp_queue[i].used == false) {
             break;
         }
     }
 
-    if (i == ARRAY_SIZE(s->dev_state[dev].rsp_queue) ||
-        s->dev_state[dev].rsp_queue[i].used == true) {
+    if (i == ARRAY_SIZE(ds->rsp_queue) || ds->rsp_queue[i].used == true) {
         error_report("Number of outstanding transactions exceeded! %d",
                       RP_MAX_OUTSTANDING_TRANSACTIONS);
         rp_handle_disconnect_locked(s, "Internal error");
@@ -1042,13 +1182,12 @@ RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id)
     }
 
     /* Got a slot, fill it in.  */
-    rp_dpkt_alloc(&s->dev_state[dev].rsp_queue[i].rsp,
-                  sizeof(s->dev_state[dev].rsp_queue[i].rsp.pkt->busaccess) +
-                  1024);
-    s->dev_state[dev].rsp_queue[i].id = id;
-    s->dev_state[dev].rsp_queue[i].valid = false;
-    s->dev_state[dev].rsp_queue[i].used = true;
-    return &s->dev_state[dev].rsp_queue[i];
+    rp_dpkt_alloc(&ds->rsp_queue[i].rsp,
+                  sizeof(ds->rsp_queue[i].rsp.pkt->busaccess) + 1024);
+    ds->rsp_queue[i].id = id;
+    ds->rsp_queue[i].valid = false;
+    ds->rsp_queue[i].used = true;
+    return &ds->rsp_queue[i];
 }
 
 static void rp_flush_pending_peer_syncs_locked(RemotePort *s);
@@ -1839,6 +1978,7 @@ static void sync_timer_hit(void *opaque)
 void rp_process(RemotePort *s)
 {
     while (true) {
+        RemotePortDynPkt local_dpkt;
         struct rp_pkt *pkt;
         unsigned int rpos;
         uint64_t session_gen;
@@ -1862,7 +2002,16 @@ void rp_process(RemotePort *s)
         rpos = qatomic_read(&s->rx_queue.rpos);
         session_gen = s->rx_queue.session_gen;
 
-        pkt = s->rx_queue.pkt[rpos].pkt;
+        /*
+         * Detach the packet buffer from the ring slot before dropping
+         * consume_mutex so a re-entrant rp_disconnect_bh() or rapid reconnect
+         * inside a nested aio_poll() cannot shrink, free, or overwrite pkt
+         * while this callback is still reading it.
+         */
+        local_dpkt = s->rx_queue.pkt[rpos];
+        s->rx_queue.pkt[rpos].pkt = NULL;
+        s->rx_queue.pkt[rpos].size = 0;
+        pkt = local_dpkt.pkt;
         trace_rp_process(s->prefix, rpos, qatomic_read(&s->rx_queue.wpos),
                          pkt->hdr.cmd, pkt->hdr.dev);
 
@@ -1908,6 +2057,8 @@ void rp_process(RemotePort *s)
 
         qemu_mutex_lock(&s->rx_queue.consume_mutex);
         if (s->rx_queue.session_gen == session_gen) {
+            rp_rx_pool_put_or_shrink(s, &local_dpkt);
+            s->rx_queue.pkt[rpos] = local_dpkt;
             qatomic_store_release(&s->rx_queue.inuse[rpos], false);
             assert(qatomic_read(&s->rx_queue.in_flight) > 0);
             qatomic_fetch_dec(&s->rx_queue.in_flight);
@@ -1917,8 +2068,16 @@ void rp_process(RemotePort *s)
                 qemu_cond_signal(&s->rx_queue.space_cond);
                 qemu_mutex_unlock(&s->rx_queue.space_mutex);
             }
+            qemu_mutex_unlock(&s->rx_queue.consume_mutex);
+        } else {
+            /*
+             * Session was disconnected or reconnected re-entrantly; free our
+             * detached buffer without touching the ring slot.
+             */
+            qemu_mutex_unlock(&s->rx_queue.consume_mutex);
+            rp_dpkt_free(&local_dpkt);
+            break;
         }
-        qemu_mutex_unlock(&s->rx_queue.consume_mutex);
     }
 }
 
@@ -2075,7 +2234,8 @@ static bool rp_pt_process_pkt(RemotePort *s, RemotePortDynPkt *dpkt)
     if (pkt->hdr.flags & RP_PKT_FLAGS_response) {
         uint32_t dev = pkt->hdr.dev;
         uint32_t id = pkt->hdr.id;
-        int i;
+        RemotePortDevState *ds;
+        int i = RP_MAX_OUTSTANDING_TRANSACTIONS;
 
         if (pkt->hdr.flags & RP_PKT_FLAGS_posted) {
             return true;
@@ -2083,23 +2243,24 @@ static bool rp_pt_process_pkt(RemotePort *s, RemotePortDynPkt *dpkt)
 
         qemu_mutex_lock(&s->rsp_mutex);
 
-        /* Try to find a per-device slot first.  */
-        for (i = 0; i < ARRAY_SIZE(s->dev_state[dev].rsp_queue); i++) {
-            if (qatomic_read(&s->devs[dev]) && s->dev_state[dev].rsp_queue[i].used == true
-                && s->dev_state[dev].rsp_queue[i].id == id) {
-                break;
+        ds = qatomic_load_acquire(&s->dev_state[dev]);
+        if (ds && qatomic_load_acquire(&s->devs[dev])) {
+            for (i = 0; i < ARRAY_SIZE(ds->rsp_queue); i++) {
+                if (ds->rsp_queue[i].used && ds->rsp_queue[i].id == id) {
+                    break;
+                }
             }
         }
 
-        if (i < ARRAY_SIZE(s->dev_state[dev].rsp_queue)) {
-            if (s->dev_state[dev].rsp_queue[i].valid) {
+        if (ds && i < ARRAY_SIZE(ds->rsp_queue)) {
+            if (ds->rsp_queue[i].valid) {
                 qemu_log_mask(LOG_GUEST_ERROR,
                               "%s: Duplicate response dev=%u id=%u\n",
                               s->prefix, dev, id);
             } else {
-                rp_dpkt_swap(&s->dev_state[dev].rsp_queue[i].rsp, dpkt);
-                s->dev_state[dev].rsp_queue[i].valid = true;
-                qemu_cond_signal(&s->dev_state[dev].rsp_queue[i].cond);
+                rp_dpkt_swap(&ds->rsp_queue[i].rsp, dpkt);
+                ds->rsp_queue[i].valid = true;
+                qemu_cond_signal(&ds->rsp_queue[i].cond);
             }
         } else if (pkt->hdr.cmd == RP_CMD_sync) {
             if (!s->sync.in_flight || id != s->sync.id ||
@@ -2180,17 +2341,21 @@ static void rp_pt_abort_malformed_resp(RemotePort *s, struct rp_pkt *pkt)
 
     qemu_mutex_lock(&s->rsp_mutex);
     if (dev < REMOTE_PORT_MAX_DEVS) {
-        for (i = 0; i < ARRAY_SIZE(s->dev_state[dev].rsp_queue); i++) {
-            if (s->dev_state[dev].rsp_queue[i].used &&
-                s->dev_state[dev].rsp_queue[i].id == id &&
-                !s->dev_state[dev].rsp_queue[i].valid) {
-                if (rp_dpkt_is_valid(&s->dev_state[dev].rsp_queue[i].rsp)) {
-                    rp_dpkt_invalidate(&s->dev_state[dev].rsp_queue[i].rsp);
+        RemotePortDevState *ds = qatomic_load_acquire(&s->dev_state[dev]);
+
+        if (ds) {
+            for (i = 0; i < ARRAY_SIZE(ds->rsp_queue); i++) {
+                if (ds->rsp_queue[i].used &&
+                    ds->rsp_queue[i].id == id &&
+                    !ds->rsp_queue[i].valid) {
+                    if (rp_dpkt_is_valid(&ds->rsp_queue[i].rsp)) {
+                        rp_dpkt_invalidate(&ds->rsp_queue[i].rsp);
+                    }
+                    ds->rsp_queue[i].valid = true;
+                    qemu_cond_signal(&ds->rsp_queue[i].cond);
+                    qemu_mutex_unlock(&s->rsp_mutex);
+                    return;
                 }
-                s->dev_state[dev].rsp_queue[i].valid = true;
-                qemu_cond_signal(&s->dev_state[dev].rsp_queue[i].cond);
-                qemu_mutex_unlock(&s->rsp_mutex);
-                return;
             }
         }
     }
@@ -2214,32 +2379,51 @@ static void rp_pt_abort_malformed_resp(RemotePort *s, struct rp_pkt *pkt)
 
 static int rp_read_pkt(RemotePort *s, RemotePortDynPkt *dpkt, bool *valid)
 {
+    struct rp_pkt hdr_pkt;
     struct rp_pkt *pkt;
+    size_t need;
     int used;
-    int r = 0;
+    int r;
 
     *valid = true;
-    rp_dpkt_alloc(dpkt, sizeof(dpkt->pkt->busaccess) + 1024);
-    pkt = dpkt->pkt;
-
-    r = rp_recv(s, pkt, sizeof pkt->hdr);
+    r = rp_recv(s, &hdr_pkt.hdr, sizeof(hdr_pkt.hdr));
     if (r <= 0) {
         return r;
     }
-    used = rp_decode_hdr((void *) &pkt->hdr);
-    assert(used == sizeof pkt->hdr);
+    used = rp_decode_hdr(&hdr_pkt);
+    assert(used == sizeof(hdr_pkt.hdr));
 
-    if (pkt->hdr.len > RP_MAX_PKT_LEN) {
+    if (hdr_pkt.hdr.len > RP_MAX_PKT_LEN) {
         error_report("%s: Packet length %" PRIu32 " exceeds max %u",
-                     s->prefix, pkt->hdr.len, RP_MAX_PKT_LEN);
+                     s->prefix, hdr_pkt.hdr.len, RP_MAX_PKT_LEN);
         rp_handle_disconnect(s, "Packet length too large");
         return -1;
     }
 
+    need = sizeof(hdr_pkt.hdr) + (size_t)hdr_pkt.hdr.len;
+    if (need > RP_DPKT_SHRINK_THRESHOLD) {
+        if (dpkt->size < need) {
+            RemotePortDynPkt pooled = {0};
+
+            if (rp_rx_pool_take(s, need, &pooled)) {
+                rp_dpkt_free(dpkt);
+                *dpkt = pooled;
+            } else {
+                rp_dpkt_reserve(dpkt, need);
+            }
+        }
+    } else {
+        if (dpkt->size > RP_DPKT_SHRINK_THRESHOLD) {
+            rp_dpkt_shrink(dpkt);
+        }
+        rp_dpkt_reserve(dpkt, MAX(need, sizeof(dpkt->pkt->busaccess) + 1024));
+    }
+
+    pkt = dpkt->pkt;
+    pkt->hdr = hdr_pkt.hdr;
+    r = 0;
+
     if (pkt->hdr.len) {
-        rp_dpkt_alloc(dpkt, sizeof pkt->hdr + pkt->hdr.len);
-        /* pkt may move due to realloc.  */
-        pkt = dpkt->pkt;
         r = rp_recv(s, &pkt->hdr + 1, pkt->hdr.len);
         if (r <= 0) {
             return r;
@@ -2268,13 +2452,11 @@ static void *rp_protocol_thread(void *arg)
     unsigned int i;
     int r;
 
-    /* Make sure we have a decent bufsize to start with.  */
+    /* Make sure we have a decent bufsize for sync responses.  */
     qemu_mutex_lock(&s->rsp_mutex);
     rp_dpkt_alloc(&s->rspqueue, sizeof s->rspqueue.pkt->busaccess + 1024);
     qemu_mutex_unlock(&s->rsp_mutex);
     for (i = 0; i < ARRAY_SIZE(s->rx_queue.pkt); i++) {
-        rp_dpkt_alloc(&s->rx_queue.pkt[i],
-                      sizeof s->rx_queue.pkt[i].pkt->busaccess + 1024);
         qatomic_store_release(&s->rx_queue.inuse[i], false);
     }
 
@@ -2290,6 +2472,7 @@ static void *rp_protocol_thread(void *arg)
         r = rp_read_pkt(s, dpkt, &valid);
         if (r <= 0) {
             /* Disconnected.  */
+            rp_dpkt_shrink(dpkt);
             qatomic_store_release(&s->rx_queue.inuse[wpos], false);
             smp_mb();
             if (unlikely(qatomic_load_acquire(&s->rx_queue.producer_waiting))) {
@@ -2311,6 +2494,7 @@ static void *rp_protocol_thread(void *arg)
             handled = true;
         }
         if (handled) {
+            rp_rx_pool_put_or_shrink(s, dpkt);
             qatomic_store_release(&s->rx_queue.inuse[wpos], false);
         }
     }
@@ -2386,16 +2570,27 @@ static void rp_reset_session_for_reconnect(RemotePort *s)
     qatomic_store_release(&s->rx_queue.in_flight, 0);
     s->rx_queue.session_gen++;
     memset(s->rx_queue.inuse, 0, sizeof(s->rx_queue.inuse));
+    for (i = 0; i < ARRAY_SIZE(s->rx_queue.pkt); i++) {
+        rp_dpkt_shrink(&s->rx_queue.pkt[i]);
+    }
+    rp_rx_pool_drain(s);
     if (rp_dpkt_is_valid(&s->rspqueue)) {
         rp_dpkt_invalidate(&s->rspqueue);
     }
     for (i = 0; i < REMOTE_PORT_MAX_DEVS; i++) {
+        RemotePortDevState *ds = qatomic_load_acquire(&s->dev_state[i]);
+
+        if (!ds) {
+            continue;
+        }
         for (t = 0; t < RP_MAX_OUTSTANDING_TRANSACTIONS; t++) {
-            if (rp_dpkt_is_valid(&s->dev_state[i].rsp_queue[t].rsp)) {
-                rp_dpkt_invalidate(&s->dev_state[i].rsp_queue[t].rsp);
+            if (rp_dpkt_is_valid(&ds->rsp_queue[t].rsp)) {
+                rp_dpkt_invalidate(&ds->rsp_queue[t].rsp);
+            } else {
+                rp_dpkt_shrink(&ds->rsp_queue[t].rsp);
             }
-            s->dev_state[i].rsp_queue[t].used = false;
-            s->dev_state[i].rsp_queue[t].valid = false;
+            ds->rsp_queue[t].used = false;
+            ds->rsp_queue[t].valid = false;
         }
     }
     qatomic_set(&s->peer_disconnected, false);
@@ -2459,6 +2654,9 @@ static void rp_realize(DeviceState *dev, Error **errp)
     qemu_mutex_init(&s->rx_queue.consume_mutex);
     qemu_mutex_init(&s->rx_queue.space_mutex);
     qemu_cond_init(&s->rx_queue.space_cond);
+    qemu_mutex_init(&s->rx_pool.lock);
+    s->rx_pool.count = 0;
+    s->rx_pool.small_streak = 0;
     s->rx_wait_cond = NULL;
 
     s->prefix = object_get_canonical_path(OBJECT(dev));
@@ -2534,6 +2732,7 @@ static void rp_realize(DeviceState *dev, Error **errp)
 err_init:
     g_free(s->prefix);
     s->prefix = NULL;
+    qemu_mutex_destroy(&s->rx_pool.lock);
     qemu_cond_destroy(&s->rx_queue.space_cond);
     qemu_mutex_destroy(&s->rx_queue.space_mutex);
     qemu_mutex_destroy(&s->rx_queue.consume_mutex);
@@ -2622,17 +2821,29 @@ static void rp_unrealize(DeviceState *dev)
 
 
     rp_dpkt_free(&s->rspqueue);
+    rp_rx_pool_drain(s);
     for (i = 0; i < ARRAY_SIZE(s->rx_queue.pkt); i++) {
         rp_dpkt_free(&s->rx_queue.pkt[i]);
     }
     for (i = 0; i < REMOTE_PORT_MAX_DEVS; i++) {
-        for (t = 0; t < RP_MAX_OUTSTANDING_TRANSACTIONS; t++) {
-            rp_dpkt_free(&s->dev_state[i].rsp_queue[t].rsp);
-            s->dev_state[i].rsp_queue[t].used = false;
-            s->dev_state[i].rsp_queue[t].valid = false;
+        RemotePortDevState *ds = s->dev_state[i];
+
+        if (!ds) {
+            continue;
+        }
+        if (!s->devs[i]) {
+            rp_dev_state_free(ds);
+            s->dev_state[i] = NULL;
+        } else {
+            for (t = 0; t < RP_MAX_OUTSTANDING_TRANSACTIONS; t++) {
+                rp_dpkt_free(&ds->rsp_queue[t].rsp);
+                ds->rsp_queue[t].used = false;
+                ds->rsp_queue[t].valid = false;
+            }
         }
     }
 
+    qemu_mutex_destroy(&s->rx_pool.lock);
     qemu_cond_destroy(&s->rx_queue.space_cond);
     qemu_mutex_destroy(&s->rx_queue.space_mutex);
     qemu_mutex_destroy(&s->rx_queue.consume_mutex);
@@ -2643,6 +2854,17 @@ static void rp_unrealize(DeviceState *dev)
 
     g_free(s->prefix);
     s->prefix = NULL;
+}
+
+static void rp_finalize(Object *obj)
+{
+    RemotePort *s = REMOTE_PORT(obj);
+    int i;
+
+    for (i = 0; i < REMOTE_PORT_MAX_DEVS; i++) {
+        rp_dev_state_free(s->dev_state[i]);
+        s->dev_state[i] = NULL;
+    }
 }
 
 static const VMStateDescription vmstate_rp = {
@@ -2666,38 +2888,6 @@ static Property rp_properties[] = {
 
 static void rp_init(Object *obj)
 {
-    RemotePort *s = REMOTE_PORT(obj);
-    int t;
-    int i;
-
-    for (i = 0; i < REMOTE_PORT_MAX_DEVS; ++i) {
-        char *name = g_strdup_printf("remote-port-dev%d", i);
-        object_property_add_link(obj, name, TYPE_REMOTE_PORT_DEVICE,
-                             (Object **)&s->devs[i],
-                             qdev_prop_allow_set_link_before_realize,
-                             0);
-        g_free(name);
-
-
-        for (t = 0; t < RP_MAX_OUTSTANDING_TRANSACTIONS; t++) {
-            qemu_cond_init(&s->dev_state[i].rsp_queue[t].cond);
-            s->dev_state[i].rsp_queue[t].used = false;
-            s->dev_state[i].rsp_queue[t].valid = false;
-        }
-    }
-}
-
-static void rp_finalize(Object *obj)
-{
-    RemotePort *s = REMOTE_PORT(obj);
-    int i;
-    int t;
-
-    for (i = 0; i < REMOTE_PORT_MAX_DEVS; i++) {
-        for (t = 0; t < RP_MAX_OUTSTANDING_TRANSACTIONS; t++) {
-            qemu_cond_destroy(&s->dev_state[i].rsp_queue[t].cond);
-        }
-    }
 }
 
 struct rp_peer_state *rp_get_peer(RemotePort *s)

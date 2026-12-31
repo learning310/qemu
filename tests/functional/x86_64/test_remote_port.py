@@ -2720,7 +2720,7 @@ class RemotePortTest(QemuSystemTest):
         )
 
     def test_link_properties_immutable_after_realize(self):
-        """rp-adaptor0 and remote-port-dev* links must reject post-realize changes."""
+        """rp-adaptor0 links must reject post-realize changes."""
         self.require_device("remote-port")
         self.require_device("remote-port-memory-master")
         self.require_device("remote-port-memory-slave")
@@ -2762,7 +2762,6 @@ class RemotePortTest(QemuSystemTest):
             qmp.recv(4096)
 
             for path, prop in (
-                ("/machine/peripheral/rp0", "remote-port-dev0"),
                 ("/machine/peripheral/mm0", "rp-adaptor0"),
                 ("/machine/peripheral/ms0", "rp-adaptor0"),
                 ("/machine/peripheral/gpio0", "rp-adaptor0"),
@@ -8916,6 +8915,413 @@ class RemotePortTest(QemuSystemTest):
                         f"expected PCI_STATUS_CAP_LIST preserved in error status=0x{read_val['status']:04x}")
         self.assertEqual(read_val["cap_hdr"], 0xffffffff)
         self.assertEqual(rpc_addrs, [(0x34, 4), (0x04, 4), (0x80, 4)])
+
+    def test_rp_process_reentrant_disconnect_large_pkt_no_uaf(self):
+        """Reentrant disconnect during >64 KiB DMA write must not UAF or corrupt new session."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+        self.require_device("remote-port-memory-master")
+        self.require_device("virtio-scsi-pci")
+
+        rp_sock = self._sock_path(f"rp-reent-big-{time.monotonic_ns()}.sock")
+        qt_sock = self._sock_path(f"qt-reent-big-{time.monotonic_ns()}.sock")
+
+        qt_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        qt_srv.bind(qt_sock)
+        qt_srv.listen(1)
+        qt_srv.settimeout(5)
+
+        proc = subprocess.Popen(
+            [
+                self.qemu_bin,
+                "-display", "none", "-nodefaults", "-M", "pc", "-accel", "qtest",
+                "-qtest", f"unix:{qt_sock}",
+                "-chardev", f"socket,id=rpchr,path={rp_sock},server=on,wait=off",
+                "-device", "remote-port,id=rp0,chrdev-id=rpchr,exit-on-disconnect=false",
+                "-device", "remote-port-pci-device,id=rppci,addr=0x4,rp-adaptor0=rp0,"
+                           "rp-chan0=0,nr-mm-bars=1,bar-size0=0x1000",
+                "-device", "remote-port-memory-master,id=mm,rp-adaptor0=rp0,rp-chan0=40,"
+                           "map-num=1,map-offset=0xe0003000,map-size=0x1000,relative=true",
+                "-device", "virtio-scsi-pci,id=vscsi,addr=0x5",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        qts = None
+        conn1 = None
+        conn2 = None
+        try:
+            qts, _ = qt_srv.accept()
+            qt = _QTestClient(qts)
+
+            deadline = time.monotonic() + 5
+            while not os.path.exists(rp_sock) and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)
+            qt.pci_cfg_writel(0, 5, 0, 0x20, 0xe0004000)
+            qt.pci_cfg_writel(0, 5, 0, 0x24, 0)
+            qt.pci_cfg_writew(0, 5, 0, 0x04, 0x0002)
+
+            conn1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn1.settimeout(5)
+            conn1.connect(rp_sock)
+            _send_hello(conn1)
+            pkt = _recv_pkt(conn1)
+            self.assertIsNotNone(pkt)
+            self.assertEqual(pkt[0], RP_CMD_HELLO)
+
+            # 128 KiB (> 64 KiB RP_DPKT_SHRINK_THRESHOLD) DMA write spanning
+            # 0xe0003ffc..0xe0023ffb: hits mm at 0xe0003ffc, disconnect wakes
+            # it and schedules rp_disconnect_bh, then 0xe0004000..0xe0004014
+            # triggers virtio_scsi_reset -> aio_poll -> rp_disconnect_bh while
+            # dma_memory_rw() still has ~128 KiB left to read from the packet.
+            big_payload = bytes(128 * 1024)
+            conn1.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 9101, 0, RP_PCI_DEV_DMA,
+                0xe0003ffc, len(big_payload), data=big_payload,
+            ))
+            mm_pkt = _recv_pkt(conn1)
+            self.assertIsNotNone(mm_pkt)
+            self.assertEqual((mm_pkt[0], mm_pkt[4]), (RP_CMD_WRITE, 40))
+
+            conn1.close()
+            conn1 = None
+
+            # Rapid reconnect and immediate packet into slot 0 must be isolated.
+            conn2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn2.settimeout(5)
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    conn2.connect(rp_sock)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline or proc.poll() is not None:
+                        raise
+                    time.sleep(0.01)
+
+            self.assertIsNone(proc.poll(), "QEMU crashed/UAF during large-pkt reentrant disconnect")
+            _send_hello(conn2)
+            pkt2 = _recv_pkt(conn2)
+            self.assertIsNotNone(pkt2)
+            self.assertEqual(pkt2[0], RP_CMD_HELLO)
+
+            pat = bytes(((i * 19 + 5) & 0xff) for i in range(4096))
+            conn2.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 9102, 0, RP_PCI_DEV_DMA, 0x200000, len(pat),
+                data=pat,
+            ))
+            wrsp = _recv_pkt(conn2)
+            self.assertIsNotNone(wrsp)
+            self.assertEqual((wrsp[0], wrsp[2]), (RP_CMD_WRITE, 9102))
+
+            conn2.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 9103, 0, RP_PCI_DEV_DMA, 0x200000, len(pat),
+            ))
+            rrsp = _recv_pkt(conn2)
+            self.assertIsNotNone(rrsp)
+            self.assertEqual((rrsp[0], rrsp[2]), (RP_CMD_READ, 9103))
+            self.assertEqual(_unpack_busaccess_ext(rrsp[5])[6], pat)
+        finally:
+            for s in (conn1, conn2, qts, qt_srv):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+            for p in (rp_sock, qt_sock):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_iommu_large_dma_read_zero_copy(self):
+        """Multi-page DMA read (>4 KiB) across contiguous and scattered VT-d pages."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+        self.require_device("intel-iommu")
+
+        iommu_ready = threading.Event()
+        peer_done = threading.Event()
+
+        # VT-d root/context/4-level page tables in guest RAM for bus 0, devfn 0x20 (00:04.0).
+        dmar_base = 0xfed90000
+        dmar_gcmd = dmar_base + 0x18
+        dmar_rtaddr = dmar_base + 0x20
+        vtd_gcmd_srtp = 1 << 30
+        vtd_gcmd_te = 1 << 31
+
+        root_gpa = 0x100000
+        ctx_gpa = 0x101000
+        pml4_gpa = 0x102000
+        pdpt_gpa = 0x103000
+        pd_gpa = 0x104000
+        pt_gpa = 0x105000
+
+        # Map IOVA 0x0000..0x3fff (16 KiB = 4 pages):
+        #   page 0 -> 0x200000, page 1 -> 0x201000 (contiguous pair -> coalesced!)
+        #   page 2 -> 0x208000, page 3 -> 0x203000 (scattered -> multi-iovec writev!)
+        page_gpas = (0x200000, 0x201000, 0x208000, 0x203000)
+        expected = b"".join(
+            bytes(((p * 61 + i * 17 + 3) & 0xff) for i in range(4096))
+            for p in range(len(page_gpas))
+        )
+
+        def write64(qt, addr, val):
+            qt.writel(addr, val & 0xffffffff)
+            qt.writel(addr + 4, (val >> 32) & 0xffffffff)
+
+        def qtest(qt):
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)
+            for tbl in (root_gpa, ctx_gpa, pml4_gpa, pdpt_gpa, pd_gpa, pt_gpa):
+                qt.cmd(f"memset 0x{tbl:x} 0x1000 0x00")
+            write64(qt, root_gpa, ctx_gpa | 1)
+            write64(qt, root_gpa + 8, 0)
+            ctx_off = ctx_gpa + 0x20 * 16
+            write64(qt, ctx_off, pml4_gpa | 1)
+            write64(qt, ctx_off + 8, 2 | (1 << 8))
+            write64(qt, pml4_gpa, pdpt_gpa | 0x3)
+            write64(qt, pdpt_gpa, pd_gpa | 0x3)
+            write64(qt, pd_gpa, pt_gpa | 0x3)
+            for idx, gpa in enumerate(page_gpas):
+                write64(qt, pt_gpa + idx * 8, gpa | 0x3)
+                chunk = expected[idx * 4096:(idx + 1) * 4096]
+                qt.cmd(f"write 0x{gpa:x} 0x1000 0x{chunk.hex()}")
+            write64(qt, dmar_rtaddr, root_gpa)
+            qt.writel(dmar_gcmd, vtd_gcmd_srtp)
+            qt.writel(dmar_gcmd, vtd_gcmd_srtp | vtd_gcmd_te)
+            iommu_ready.set()
+            self.assertTrue(peer_done.wait(timeout=8))
+
+        def peer(conn):
+            self.assertTrue(iommu_ready.wait(timeout=6))
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 9201, 0, RP_PCI_DEV_DMA,
+                addr=0x0, length=len(expected),
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(alen, len(expected))
+            self.assertEqual(rdata, expected)
+            peer_done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "intel-iommu,id=iommu0",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4",
+            ],
+            qtest, peer,
+        )
+        self.assertTrue(peer_done.is_set())
+
+    def test_rx_buffered_burst_and_large_writev_dma_read(self):
+        """Buffered RX handles bursts; large DMA reads use zero-copy writev and safe fallback."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-slave")
+
+        done = threading.Event()
+        sizes = (4096, 65536, 128 * 1024)
+        patterns = {
+            sz: bytes(((i * 73 + sz) & 0xff) for i in range(sz))
+            for sz in sizes
+        }
+        base_addr = 0x200000
+        # High address likely to span end of default RAM or hit unmapped MMIO.
+        fault_addr = 0x40000000 - 2048
+
+        def qtest(qt):
+            self.assertTrue(done.wait(timeout=8))
+
+        def peer(conn):
+            # 1) Send 128 pipelined SYNC packets in a single sendall() burst.
+            burst = b"".join(_pack_sync(5000 + i, 0, 0, 0) for i in range(128))
+            conn.sendall(burst)
+            for i in range(128):
+                rsp = _recv_pkt(conn)
+                self.assertIsNotNone(rsp)
+                self.assertEqual((rsp[0], rsp[2]), (RP_CMD_SYNC, 5000 + i))
+                self.assertTrue(rsp[3] & RP_PKT_FLAGS_RESPONSE)
+
+            # 2) Write & read back 4 KiB, 64 KiB, and sustained 128 KiB bursts
+            #    (exercising rx_pool reuse and idle decay after small packets).
+            pid = 5200
+            for sz in sizes:
+                data = patterns[sz]
+                iters = 8 if sz == 128 * 1024 else 1
+                for _ in range(iters):
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_WRITE, pid, 0, 0, addr=base_addr, length=sz,
+                        data=data,
+                    ))
+                    wrsp = _recv_pkt(conn)
+                    self.assertIsNotNone(wrsp)
+                    _, attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(wrsp[5])
+                    self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+                    pid += 1
+
+                conn.sendall(_pack_busaccess_ext(
+                    RP_CMD_READ, pid, 0, 0, addr=base_addr, length=sz,
+                ))
+                rrsp = _recv_pkt(conn)
+                self.assertIsNotNone(rrsp)
+                _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rrsp[5])
+                self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+                self.assertEqual(alen, sz)
+                self.assertEqual(rdata, data)
+                pid += 1
+
+            # 64 small packets trigger rx_pool idle drain.
+            drain_burst = b"".join(_pack_sync(5600 + i, 0, 0, 0) for i in range(64))
+            conn.sendall(drain_burst)
+            for i in range(64):
+                rsp = _recv_pkt(conn)
+                self.assertIsNotNone(rsp)
+                self.assertEqual((rsp[0], rsp[2]), (RP_CMD_SYNC, 5600 + i))
+
+            # 3) Large read spanning mapped RAM into unmapped space must fall back
+            #    cleanly and return error + zeroed payload (not partial RAM bytes).
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, pid, 0, 0, addr=fault_addr, length=4096,
+            ))
+            frsp = _recv_pkt(conn)
+            self.assertIsNotNone(frsp)
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(frsp[5])
+            self.assertNotEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(alen, 4096)
+            self.assertEqual(rdata, bytes(4096))
+            done.set()
+
+        self._run_with_qtest_and_peer(
+            ["-device", "remote-port-memory-slave,rp-adaptor0=rp0,rp-chan0=0"],
+            qtest, peer,
+        )
+
+    def test_no_unused_remote_port_dev_qom_properties(self):
+        """remote-port must not eagerly register 1024 unused remote-port-dev* properties."""
+        self.require_device("remote-port")
+        sock_path = self._sock_path(f"rp-qomlist-{time.monotonic_ns()}.sock")
+        qmp_path = self._sock_path(f"qmp-qomlist-{time.monotonic_ns()}.sock")
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "tcg",
+            "-display", "none", "-nodefaults", "-S",
+            "-qmp", f"unix:{qmp_path},server=on,wait=off",
+            "-chardev", f"socket,id=rpc,path={sock_path},server=on,wait=off",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        qmp = None
+        try:
+            for _ in range(50):
+                if os.path.exists(qmp_path):
+                    break
+                time.sleep(0.05)
+            qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qmp.settimeout(4)
+            qmp.connect(qmp_path)
+            qmp.recv(4096)
+            qmp.sendall(b'{"execute":"qmp_capabilities"}\n')
+            qmp.recv(4096)
+            qmp.sendall(b'{"execute":"qom-list","arguments":{"path":"/machine/peripheral/rp0"}}\n')
+            buf = b""
+            while b'"return"' not in buf:
+                chunk = qmp.recv(65536)
+                self.assertTrue(chunk)
+                buf += chunk
+            props = [item["name"] for item in json.loads(buf.decode())["return"]]
+            rp_dev_props = [p for p in props if p.startswith("remote-port-dev")]
+            self.assertEqual(rp_dev_props, [])
+        finally:
+            if qmp is not None:
+                qmp.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            for p in (sock_path, qmp_path):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_disconnect_shrinks_queued_oversized_rx_pkts(self):
+        """Disconnect/reconnect must shrink oversized rx_queue buffers not yet consumed."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-slave")
+
+        def get_rss_kb(pid):
+            with open(f"/proc/{pid}/status", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1])
+            return 0
+
+        rp_sock = self._sock_path(f"rp-rss-shrink-{time.monotonic_ns()}.sock")
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "qtest",
+            "-display", "none", "-nodefaults",
+            "-chardev", f"socket,id=rpc,path={rp_sock},server=on,wait=off",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc,exit-on-disconnect=false",
+            "-device", "remote-port-memory-slave,rp-adaptor0=rp0,rp-chan0=1",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        c1 = c2 = None
+        try:
+            deadline = time.monotonic() + 5
+            while not os.path.exists(rp_sock) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c1.settimeout(5)
+            c1.connect(rp_sock)
+            self.assertEqual(_recv_pkt(c1)[0], RP_CMD_HELLO)
+            _send_hello(c1)
+            time.sleep(0.1)
+            rss_before = get_rss_kb(proc.pid)
+
+            # Queue 2 x 16 MiB packets immediately followed by an oversized header
+            # that triggers disconnect before rp_process() drains rx_queue.
+            big = b"\xaa" * (16 * 1024 * 1024)
+            p1 = _pack_busaccess_ext(
+                RP_CMD_WRITE, 10, 0, 999, addr=0, length=len(big),
+                stream_width=len(big), data=big,
+            )
+            p2 = _pack_busaccess_ext(
+                RP_CMD_WRITE, 11, 0, 999, addr=0, length=len(big),
+                stream_width=len(big), data=big,
+            )
+            bad_hdr = struct.pack(">5I", RP_CMD_WRITE, 0x7fffffff, 12, 0, 999)
+            c1.sendall(p1 + p2 + bad_hdr)
+            time.sleep(0.3)
+            c1.close()
+            c1 = None
+            time.sleep(0.2)
+
+            c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c2.settimeout(5)
+            c2.connect(rp_sock)
+            self.assertEqual(_recv_pkt(c2)[0], RP_CMD_HELLO)
+            _send_hello(c2)
+            time.sleep(0.2)
+            rss_after = get_rss_kb(proc.pid)
+            self.assertLess(
+                rss_after - rss_before, 8192,
+                f"Oversized rx_queue buffers not shrunk on disconnect: "
+                f"before={rss_before} KiB after={rss_after} KiB",
+            )
+        finally:
+            for s in (c1, c2):
+                if s is not None:
+                    s.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+            if os.path.exists(rp_sock):
+                os.unlink(rp_sock)
 
     def _run_async_sync_barrier_qmp_test(self, extra_qemu_args):
         """Async sync_timer_hit must keep QMP responsive AND freeze virtual clock."""
