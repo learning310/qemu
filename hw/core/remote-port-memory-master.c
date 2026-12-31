@@ -11,6 +11,7 @@
 
 #include "qemu/osdep.h"
 #include "system/system.h"
+#include "qemu/main-loop.h"
 #include "qemu/log.h"
 #include "qapi/qmp/qerror.h"
 #include "qapi/error.h"
@@ -46,6 +47,7 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
     struct rp_encode_busaccess_in in = {0};
     int i;
     int len;
+    bool posted = tr->rw && tr->posted;
     MemTxResult ret;
 
     /*
@@ -57,6 +59,25 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
     }
     if (qatomic_read(&rp->finalizing) || qatomic_read(&rp->peer_disconnected)) {
         return MEMTX_ERROR;
+    }
+
+    if (posted) {
+        /*
+         * Pump any queued peer requests (e.g., DMA reads) before issuing
+         * posted writes so tight vCPU posted-write bursts holding BQL cannot
+         * starve rp_process() or deadlock when the socket send buffer fills.
+         * Do this before allocating the packet ID, sampling vmclk, encoding,
+         * and tracing so peer responses emitted during rp_process() keep
+         * wire-order IDs and monotonic timestamps.
+         */
+        if (bql_locked() && qatomic_read(&rp->rx_queue.process_depth) == 0 &&
+            rp_has_work(rp)) {
+            rp_process(rp);
+        }
+        if (qatomic_read(&rp->finalizing) ||
+            qatomic_read(&rp->peer_disconnected)) {
+            return MEMTX_ERROR;
+        }
     }
 
     data = rp_busaccess_tx_dataptr_ext(peer, &pay.pkt, def_attr);
@@ -73,6 +94,7 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
 
     in.cmd = tr->rw ? RP_CMD_write : RP_CMD_read;
     in.id = rp_new_id(rp);
+    in.flags = posted ? RP_PKT_FLAGS_posted : 0;
     in.dev = rp_dev;
     in.clk = rp_normalized_vmclk(rp);
     in.master_id = tr->attr.requester_id;
@@ -87,8 +109,20 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
     trace_remote_port_memory_master_tx_busaccess(rp_cmd_to_string(in.cmd),
         in.id, in.flags, in.dev, in.addr, in.size, in.attr);
 
+    if (posted) {
+        if (rp_write(rp, (void *)&pay, len) < 0) {
+            return MEMTX_ERROR;
+        }
+        return MEMTX_OK;
+    }
+
+    uint64_t slot_gen = 0;
+
     rp_rsp_mutex_lock(rp);
     rsp_slot = rp_dev_alloc_slot(rp, in.dev, in.id);
+    if (rsp_slot) {
+        slot_gen = rsp_slot->session_gen;
+    }
     rp_rsp_mutex_unlock(rp);
     if (!rsp_slot) {
         return MEMTX_ERROR;
@@ -96,18 +130,22 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
 
     if (rp_write(rp, (void *) &pay, len) < 0) {
         rp_rsp_mutex_lock(rp);
-        rp_resp_slot_done(rp, rsp_slot);
+        rp_resp_slot_done(rp, rsp_slot, slot_gen);
         rp_rsp_mutex_unlock(rp);
         return MEMTX_ERROR;
     }
 
     rp_rsp_mutex_lock(rp);
-    rsp_slot = rp_dev_wait_slot(rp, rsp_slot);
+    rsp_slot = rp_dev_wait_slot(rp, rsp_slot, slot_gen);
+    if (!rsp_slot) {
+        rp_rsp_mutex_unlock(rp);
+        return MEMTX_ERROR;
+    }
 
     rsp = &rsp_slot->rsp;
 
     if (!rsp_slot->valid || !rp_dpkt_is_valid(rsp)) {
-        rp_resp_slot_done(rp, rsp_slot);
+        rp_resp_slot_done(rp, rsp_slot, slot_gen);
         rp_rsp_mutex_unlock(rp);
         return MEMTX_ERROR;
     }
@@ -120,7 +158,7 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
                       "%s: Unexpected response cmd=%u (expected %u) id=%u\n",
                       TYPE_REMOTE_PORT_MEMORY_MASTER,
                       rsp->pkt->hdr.cmd, in.cmd, in.id);
-        rp_resp_slot_done(rp, rsp_slot);
+        rp_resp_slot_done(rp, rsp_slot, slot_gen);
         rp_rsp_mutex_unlock(rp);
         return MEMTX_ERROR;
     }
@@ -170,7 +208,7 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
         rsp->pkt->busaccess.len, rsp->pkt->busaccess.attributes);
 
 
-    rp_resp_slot_done(rp, rsp_slot);
+    rp_resp_slot_done(rp, rsp_slot, slot_gen);
 
     rp_rsp_mutex_unlock(rp);
 
@@ -187,7 +225,8 @@ MemTxResult rp_mm_access_with_def_attr(RemotePort *rp, uint32_t rp_dev,
      * This has some room for optimization but for now we use the big hammer
      * and drain the entire qeueue.
      */
-    if (rp_has_work(rp)) {
+    if (bql_locked() && qatomic_read(&rp->rx_queue.process_depth) == 0 &&
+        rp_has_work(rp)) {
         rp_process(rp);
     }
 
@@ -242,6 +281,7 @@ static MemTxResult rp_mm_write(void *opaque, hwaddr addr, uint64_t data,
 
     tr.opaque = map;
     tr.rw = true;
+    tr.posted = s->posted_writes;
     tr.addr = addr;
     tr.size = size;
     tr.attr = attrs;
@@ -362,6 +402,8 @@ static Property rp_properties[] = {
     DEFINE_PROP_UINT64("map-size", RemotePortMemoryMaster, map_size, 0),
     DEFINE_PROP_UINT32("rp-chan0", RemotePortMemoryMaster, rp_dev, 0),
     DEFINE_PROP_BOOL("relative", RemotePortMemoryMaster, relative, false),
+    DEFINE_PROP_BOOL("posted-writes", RemotePortMemoryMaster,
+                     posted_writes, false),
     DEFINE_PROP_UINT32("max-access-size", RemotePortMemoryMaster,
                        max_access_size, RP_MAX_ACCESS_SIZE),
 };

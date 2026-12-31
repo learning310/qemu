@@ -77,6 +77,7 @@ typedef struct RemotePortDeviceClass {
 typedef struct RemotePortRespSlot {
     RemotePortDynPkt rsp;
     QemuCond cond;
+    uint64_t session_gen;
     uint32_t id;
     bool used;
     bool valid;
@@ -156,6 +157,7 @@ struct RemotePort {
     QemuMutex rsp_mutex;
     QemuCond hello_cond;
     QemuCond *rx_wait_cond;
+    uint64_t rsp_session_gen;
 
 #define RX_QUEUE_SIZE 1024
     struct {
@@ -210,8 +212,10 @@ RemotePortDynPkt *rp_wait_resp(RemotePort *s);
 RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id);
 RemotePortRespSlot *rp_dev_timed_wait_slot(RemotePort *s,
                                            RemotePortRespSlot *slot,
+                                           uint64_t session_gen,
                                            int timems);
-RemotePortRespSlot *rp_dev_wait_slot(RemotePort *s, RemotePortRespSlot *slot);
+RemotePortRespSlot *rp_dev_wait_slot(RemotePort *s, RemotePortRespSlot *slot,
+                                     uint64_t session_gen);
 void rp_restart_sync_timer(RemotePort *s);
 bool rp_wait_hello(RemotePort *s);
 
@@ -222,6 +226,8 @@ void rp_process(RemotePort *s);
 
 ssize_t rp_write(RemotePort *s, const void *buf, size_t count);
 ssize_t rp_writev(RemotePort *s, const struct iovec *iov, size_t niov);
+void rp_write_hdr_and_zeros(RemotePort *s, const void *hdr,
+                            size_t hdr_len, size_t zero_len);
 
 static inline bool rp_has_work(RemotePort *s)
 {
@@ -234,8 +240,13 @@ struct rp_peer_state *rp_get_peer(RemotePort *s);
 uint32_t rp_new_id(RemotePort *s);
 
 static inline void rp_resp_slot_done(RemotePort *s,
-                                     RemotePortRespSlot *rsp_slot)
+                                     RemotePortRespSlot *rsp_slot,
+                                     uint64_t session_gen)
 {
+    if (!rsp_slot || s->rsp_session_gen != session_gen ||
+        rsp_slot->session_gen != session_gen) {
+        return;
+    }
     if (rp_dpkt_is_valid(&rsp_slot->rsp)) {
         rp_dpkt_invalidate(&rsp_slot->rsp);
     } else {

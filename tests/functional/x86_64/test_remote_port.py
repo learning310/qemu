@@ -1119,7 +1119,7 @@ class RemotePortTest(QemuSystemTest):
 
             conn.sendall(_pack_busaccess_ext(
                 RP_CMD_WRITE, 307, 0, 0, addr=0x100000, length=4,
-                width=4, data=b"\x01\x02\x03\x04",
+                width=3, data=b"\x01\x02\x03\x04",
             ))
             rsp = _recv_pkt(conn)
             self.assertIsNotNone(rsp)
@@ -1322,7 +1322,7 @@ class RemotePortTest(QemuSystemTest):
 
             conn.sendall(_pack_busaccess_ext(
                 RP_CMD_WRITE, 408, 0, RP_PCI_DEV_DMA, addr=0x120000,
-                length=4, width=2, data=b"\x01\x02\x03\x04",
+                length=4, width=3, data=b"\x01\x02\x03\x04",
             ))
             rsp = _recv_pkt(conn)
             self.assertIsNotNone(rsp)
@@ -2065,9 +2065,9 @@ class RemotePortTest(QemuSystemTest):
             self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
             self.assertEqual(rdata, bytes([0x11, 0x00, 0x33, 0x00]))
 
-            # 3. Failed DMA read (width=4): response data must be zeroed
+            # 3. Failed DMA read (invalid non-pow2 width=3): response data must be zeroed
             conn.sendall(_pack_busaccess_ext(
-                RP_CMD_READ, 1103, 0, 0, addr=0x140000, length=4, width=4,
+                RP_CMD_READ, 1103, 0, 0, addr=0x140000, length=4, width=3,
             ))
             rsp = _recv_pkt(conn)
             self.assertIsNotNone(rsp)
@@ -2137,10 +2137,10 @@ class RemotePortTest(QemuSystemTest):
             self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
             self.assertEqual(rdata, bytes([0x00, 0x66, 0x00, 0x88]))
 
-            # 3. Failed PCI DMA read (width=4): data must be zeroed
+            # 3. Failed PCI DMA read (invalid non-pow2 width=3): data must be zeroed
             conn.sendall(_pack_busaccess_ext(
                 RP_CMD_READ, 1203, 0, RP_PCI_DEV_DMA, addr=0x150000, length=4,
-                width=4,
+                width=3,
             ))
             rsp = _recv_pkt(conn)
             self.assertIsNotNone(rsp)
@@ -9200,6 +9200,336 @@ class RemotePortTest(QemuSystemTest):
             qtest, peer,
         )
 
+    def test_dma_legal_nonzero_width_and_invalid_width(self):
+        """Legal power-of-2 busaccess width works; non-pow2 or incompatible width fails."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-master")
+        self.require_device("remote-port-memory-slave")
+
+        done = threading.Event()
+        mmio_base = 0xF0000000
+
+        def qtest(qt):
+            self.assertTrue(done.wait(timeout=6))
+
+        def peer(conn):
+            # 1) Legal width=4 on 8-byte MMIO write splits into two 4-byte beats.
+            payload = struct.pack("<II", 0x11223344, 0x55667788)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 6001, 0, 1, addr=mmio_base, length=8,
+                stream_width=8, width=4, data=payload,
+            ))
+            beats = []
+            dma_rsp = None
+            while dma_rsp is None:
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                cmd, _, pid, flags, dev, body = pkt
+                if cmd == RP_CMD_WRITE and not (flags & RP_PKT_FLAGS_RESPONSE) and dev == 0:
+                    ts, attrs, addr, alen, width, sw, wdata, _ = _unpack_busaccess_ext(body)
+                    beats.append((addr, alen, wdata))
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_WRITE, pid, RP_PKT_FLAGS_RESPONSE, dev,
+                        addr, alen, stream_width=sw, attrs=attrs,
+                        ts=ts, width=width,
+                    ))
+                elif cmd == RP_CMD_WRITE and (flags & RP_PKT_FLAGS_RESPONSE) and pid == 6001:
+                    dma_rsp = pkt
+            _, attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(dma_rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(beats, [
+                (0x0, 4, struct.pack("<I", 0x11223344)),
+                (0x4, 4, struct.pack("<I", 0x55667788)),
+            ])
+
+            # 2) Legal width=4 RAM write & read succeed.
+            ram_data = bytes(range(16))
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 6002, 0, 1, addr=0x180000, length=16,
+                stream_width=16, width=4, data=ram_data,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertEqual((_unpack_busaccess_ext(rsp[5])[1] >> 8) & 0xf, RP_RESP_OK)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 6003, 0, 1, addr=0x180000, length=16,
+                stream_width=16, width=4,
+            ))
+            rsp = _recv_pkt(conn)
+            _, attrs, _, _, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(rdata, ram_data)
+
+            # 2a) Cross-page small RAM write & read with width=8 (single-pass direct RAM).
+            xpage = bytes(((i * 19 + 3) & 0xff) for i in range(64))
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 6013, 0, 1, addr=0x180fe0, length=len(xpage),
+                stream_width=len(xpage), width=8, data=xpage,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertEqual((_unpack_busaccess_ext(rsp[5])[1] >> 8) & 0xf, RP_RESP_OK)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 6014, 0, 1, addr=0x180fe0, length=len(xpage),
+                stream_width=len(xpage), width=8,
+            ))
+            rsp = _recv_pkt(conn)
+            _, attrs, _, _, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(rdata, xpage)
+
+            # 2b) Large (64 KiB) Guest RAM write & zero-copy read with legal
+            #     non-zero AXI beat width=16 take the direct-RAM fast path.
+            big_ram = bytes(((i * 41 + 9) & 0xff) for i in range(65536))
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 6007, 0, 1, addr=0x200000, length=len(big_ram),
+                stream_width=len(big_ram), width=16, data=big_ram,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertEqual((_unpack_busaccess_ext(rsp[5])[1] >> 8) & 0xf, RP_RESP_OK)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 6008, 0, 1, addr=0x200000, length=len(big_ram),
+                stream_width=len(big_ram), width=16,
+            ))
+            rsp = _recv_pkt(conn)
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(alen, len(big_ram))
+            self.assertEqual(rdata, big_ram)
+
+            # 3) Legal streaming width=2, stream_width=4, len=8 succeeds.
+            stream_data = b"\x01\x02\x03\x04\xaa\xbb\xcc\xdd"
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 6004, 0, 1, addr=0x180020, length=8,
+                stream_width=4, width=2, data=stream_data,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertEqual((_unpack_busaccess_ext(rsp[5])[1] >> 8) & 0xf, RP_RESP_OK)
+
+            # 3b) Narrow incremental transfer (len=4, sw=4, width=8) and
+            #     unaligned-length incremental transfer (len=6, sw=6, width=4)
+            #     must succeed on both RAM and MMIO.
+            narrow = b"\x12\x34\x56\x78"
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 6009, 0, 1, addr=0x180040, length=4,
+                stream_width=4, width=8, data=narrow,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertEqual((_unpack_busaccess_ext(rsp[5])[1] >> 8) & 0xf, RP_RESP_OK)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 6010, 0, 1, addr=0x180040, length=4,
+                stream_width=4, width=8,
+            ))
+            rsp = _recv_pkt(conn)
+            _, attrs, _, _, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(rdata, narrow)
+
+            unaligned = b"\xa1\xa2\xa3\xa4\xb5\xb6"
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 6011, 0, 1, addr=mmio_base + 0x10, length=6,
+                stream_width=6, width=4, data=unaligned,
+            ))
+            beats = []
+            dma_rsp = None
+            while dma_rsp is None:
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                cmd, _, pid, flags, dev, body = pkt
+                if cmd == RP_CMD_WRITE and not (flags & RP_PKT_FLAGS_RESPONSE) and dev == 0:
+                    ts, attrs, addr, alen, width, sw, wdata, _ = _unpack_busaccess_ext(body)
+                    beats.append((addr, alen, wdata))
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_WRITE, pid, RP_PKT_FLAGS_RESPONSE, dev,
+                        addr, alen, stream_width=sw, attrs=attrs,
+                        ts=ts, width=width,
+                    ))
+                elif cmd == RP_CMD_WRITE and (flags & RP_PKT_FLAGS_RESPONSE) and pid == 6011:
+                    dma_rsp = pkt
+            self.assertEqual((_unpack_busaccess_ext(dma_rsp[5])[1] >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(beats, [
+                (0x10, 4, b"\xa1\xa2\xa3\xa4"),
+                (0x14, 2, b"\xb5\xb6"),
+            ])
+
+            # 4) Invalid width=3 (non-pow2), streaming width=8 with stream_width=4
+            #    (sw < len and sw % width != 0), and stream_width=0 fail.
+            for pid, w, sw, alen in ((6005, 3, 4, 4), (6006, 8, 4, 8), (6012, 4, 0, 4)):
+                conn.sendall(_pack_busaccess_ext(
+                    RP_CMD_WRITE, pid, 0, 1, addr=0x180000, length=alen,
+                    stream_width=sw, width=w, data=bytes(range(alen)),
+                ))
+                rsp = _recv_pkt(conn)
+                _, attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(rsp[5])
+                self.assertEqual((attrs >> 8) & 0xf, RP_RESP_BUS_GENERIC_ERROR)
+
+            done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-memory-master,rp-adaptor0=rp0,rp-chan0=0,"
+                           "map-num=1,map-offset=0xf0000000,map-size=0x1000,relative=true",
+                "-device", "remote-port-memory-slave,rp-adaptor0=rp0,rp-chan0=1",
+            ],
+            qtest, peer,
+        )
+
+    def test_posted_writes_memory_master_and_pci_bar(self):
+        """posted-writes marks MMIO writes posted while keeping IO/config non-posted."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-master")
+        self.require_device("remote-port-pci-device")
+
+        done = threading.Event()
+        mm_base = 0xF0000000
+        io_base = 0xC000
+        mem_bar_base = 0xE0000000
+
+        def qtest(qt):
+            # 64 back-to-back posted writes exceed RP_MAX_OUTSTANDING_TRANSACTIONS (32).
+            for i in range(64):
+                qt.writel(mm_base + 0x10, 0xA0000000 + i)
+            self.assertEqual(qt.readl(mm_base + 0x10), 0x12345678)
+
+            # Configure PCI device (00:04.0): BAR0 = IO, BAR1 = MMIO.
+            qt.pci_cfg_writel(0, 4, 0, 0x10, io_base)
+            qt.pci_cfg_writel(0, 4, 0, 0x14, mem_bar_base)
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0003)
+
+            qt.writel(mem_bar_base + 0x20, 0xCAFEBABE)
+            qt.outl(io_base + 0x04, 0x55AA55AA)
+            self.assertTrue(done.wait(timeout=6))
+
+        def peer(conn):
+            mm_writes = []
+            seen_io = False
+            seen_mmio = False
+            seen_cfg = False
+            while not (seen_io and seen_mmio and seen_cfg):
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                cmd, _, pid, flags, dev, body = pkt
+                ts, attrs, addr, alen, width, sw, wdata, _ = _unpack_busaccess_ext(body)
+                if dev == 0 and cmd == RP_CMD_WRITE:
+                    self.assertTrue(flags & RP_PKT_FLAGS_POSTED)
+                    mm_writes.append(struct.unpack("<I", wdata)[0])
+                    if len(mm_writes) == 1:
+                        # Optional response echoing RP_PKT_FLAGS_POSTED must be ignored.
+                        conn.sendall(_pack_busaccess_ext(
+                            RP_CMD_WRITE, pid,
+                            RP_PKT_FLAGS_RESPONSE | RP_PKT_FLAGS_POSTED, dev,
+                            addr, alen, stream_width=sw, attrs=attrs,
+                            ts=ts, width=width,
+                        ))
+                elif dev == 0 and cmd == RP_CMD_READ:
+                    self.assertFalse(flags & RP_PKT_FLAGS_POSTED)
+                    self.assertEqual(len(mm_writes), 64)
+                    self.assertEqual(mm_writes[0], 0xA0000000)
+                    self.assertEqual(mm_writes[-1], 0xA000003F)
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_READ, pid, RP_PKT_FLAGS_RESPONSE, dev,
+                        addr, alen, stream_width=sw, attrs=attrs,
+                        data=struct.pack("<I", 0x12345678), ts=ts, width=width,
+                    ))
+                elif dev == 10 + RP_PCI_DEV_BAR_BASE + 1 and cmd == RP_CMD_WRITE:
+                    self.assertTrue(flags & RP_PKT_FLAGS_POSTED)
+                    self.assertFalse(attrs & RP_BUS_ATTR_IO_ACCESS)
+                    seen_mmio = True
+                elif dev == 10 + RP_PCI_DEV_BAR_BASE + 0 and cmd == RP_CMD_WRITE:
+                    self.assertFalse(flags & RP_PKT_FLAGS_POSTED)
+                    self.assertTrue(attrs & RP_BUS_ATTR_IO_ACCESS)
+                    seen_io = True
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_WRITE, pid, RP_PKT_FLAGS_RESPONSE, dev,
+                        addr, alen, stream_width=sw, attrs=attrs,
+                        ts=ts, width=width,
+                    ))
+                elif dev == 10 + RP_PCI_DEV_CONFIG and cmd == RP_CMD_WRITE:
+                    self.assertFalse(flags & RP_PKT_FLAGS_POSTED)
+                    if addr == 0x04:
+                        seen_cfg = True
+                    conn.sendall(_pack_busaccess_ext(
+                        RP_CMD_WRITE, pid, RP_PKT_FLAGS_RESPONSE, dev,
+                        addr, alen, stream_width=sw, attrs=attrs,
+                        ts=ts, width=width,
+                    ))
+                else:
+                    self.fail(f"Unexpected packet cmd={cmd} dev={dev} addr=0x{addr:x}")
+            done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-memory-master,rp-adaptor0=rp0,rp-chan0=0,"
+                           "map-num=1,map-offset=0xf0000000,map-size=0x1000,"
+                           "relative=true,posted-writes=on",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,rp-chan0=10,"
+                           "addr=0x4,nr-io-bars=1,nr-mm-bars=1,"
+                           "bar-size0=0x100,bar-size1=0x1000,"
+                           "snoop-config=on,posted-writes=on",
+            ],
+            qtest, peer,
+        )
+
+    def test_posted_writes_burst_with_peer_dma_no_deadlock(self):
+        """Sustained BQL posted-write burst (> socket buffer) must still pump peer DMA reads."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-master")
+        self.require_device("remote-port-memory-slave")
+
+        done = threading.Event()
+        mm_base = 0xF0000000
+        # 64 KiB MMIO memset issues 8,192 x 8-byte posted writes (~600 KiB of RP
+        # packets > Linux socket buffer) inside a single BQL-holding call.
+        burst_bytes = 64 * 1024
+        expected_writes = burst_bytes // 8
+        dma_len = 64 * 1024
+        dma_pattern = b"\xa5" * dma_len
+
+        def qtest(qt):
+            # Pre-populate guest RAM that peer will DMA-read mid-burst.
+            qt.cmd(f"memset 0x200000 0x{dma_len:x} 0xa5")
+            # Single continuous BQL-holding posted-write flood!
+            qt.cmd(f"memset 0x{mm_base:x} 0x{burst_bytes:x} 0x5a")
+            self.assertTrue(done.wait(timeout=8))
+
+        def peer(conn):
+            seen_writes = 0
+            dma_sent = False
+            dma_rsp_ok = False
+            while seen_writes < expected_writes or not dma_rsp_ok:
+                pkt = _recv_pkt(conn)
+                self.assertIsNotNone(pkt)
+                cmd, _, pid, flags, dev, body = pkt
+                if dev == 0 and cmd == RP_CMD_WRITE:
+                    self.assertTrue(flags & RP_PKT_FLAGS_POSTED)
+                    seen_writes += 1
+                    # Trigger a large DMA Read right at the start of the burst
+                    # while QEMU holds BQL and floods posted writes.
+                    if not dma_sent and seen_writes == 16:
+                        dma_sent = True
+                        conn.sendall(_pack_busaccess_ext(
+                            RP_CMD_READ, 8101, 0, 1,
+                            addr=0x200000, length=dma_len,
+                        ))
+                elif dev == 1 and cmd == RP_CMD_READ and (flags & RP_PKT_FLAGS_RESPONSE):
+                    self.assertEqual(pid, 8101)
+                    _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(body)
+                    self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+                    self.assertEqual(alen, dma_len)
+                    self.assertEqual(rdata, dma_pattern)
+                    dma_rsp_ok = True
+                else:
+                    self.fail(f"Unexpected packet cmd={cmd} dev={dev} flags={flags}")
+            done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-memory-master,rp-adaptor0=rp0,rp-chan0=0,"
+                           "map-num=1,map-offset=0xf0000000,map-size=0x10000,"
+                           "relative=true,posted-writes=on",
+                "-device", "remote-port-memory-slave,rp-adaptor0=rp0,rp-chan0=1",
+            ],
+            qtest, peer,
+        )
+
     def test_no_unused_remote_port_dev_qom_properties(self):
         """remote-port must not eagerly register 1024 unused remote-port-dev* properties."""
         self.require_device("remote-port")
@@ -10854,6 +11184,287 @@ class RemotePortTest(QemuSystemTest):
                 if os.path.exists(p):
                     os.unlink(p)
 
+
+    def test_dma_64bit_addr_wraparound_rejected(self):
+        """64-bit DMA address wraparound must return ADDR_ERROR without touching GPA 0."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-slave")
+
+        done = threading.Event()
+
+        def qtest(qt):
+            self.assertTrue(done.wait(timeout=6))
+
+        def peer(conn):
+            seed = b"\xAA" * 32
+            # Seed low guest RAM at GPA 0x0..0x20.
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 7101, 0, 1, addr=0x0, length=32,
+                stream_width=32, data=seed,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertEqual((_unpack_busaccess_ext(rsp[5])[1] >> 8) & 0xf,
+                             RP_RESP_OK)
+
+            # 1) Incremental write wrapping past UINT64_MAX must fail with
+            #    RP_RESP_ADDR_ERROR and leave GPA 0x0..0x20 untouched.
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 7102, 0, 1, addr=0xfffffffffffffff0, length=32,
+                stream_width=32, data=b"\xBB" * 16 + b"\xCC" * 16,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertEqual((_unpack_busaccess_ext(rsp[5])[1] >> 8) & 0xf,
+                             RP_RESP_ADDR_ERROR)
+
+            # 2) byte_en write skipping bytes 0..15 must also be rejected
+            #    instead of wrapping into GPA 0x0 and returning RP_RESP_OK.
+            be = b"\x00" * 16 + b"\xff" * 16
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 7103, 0, 1, addr=0xfffffffffffffff0, length=32,
+                stream_width=32, data=b"\xDD" * 32, byte_en=be,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertEqual((_unpack_busaccess_ext(rsp[5])[1] >> 8) & 0xf,
+                             RP_RESP_ADDR_ERROR)
+
+            # 3) Streaming write whose stream window wraps past UINT64_MAX
+            #    must also be rejected.
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 7104, 0, 1, addr=0xfffffffffffffff8, length=32,
+                stream_width=16, data=b"\xEE" * 32,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertEqual((_unpack_busaccess_ext(rsp[5])[1] >> 8) & 0xf,
+                             RP_RESP_ADDR_ERROR)
+
+            # Verify GPA 0x0..0x20 is completely intact.
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 7105, 0, 1, addr=0x0, length=32, stream_width=32,
+            ))
+            rsp = _recv_pkt(conn)
+            _, attrs, _, _, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(rdata, seed)
+
+            # 4) Small byte_en read wrapping past UINT64_MAX must return
+            #    RP_RESP_ADDR_ERROR and zeroed data (not GPA 0x0 contents).
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 7106, 0, 1, addr=0xfffffffffffffff0, length=32,
+                stream_width=32, byte_en=be,
+            ))
+            rsp = _recv_pkt(conn)
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_ADDR_ERROR)
+            self.assertEqual(alen, 32)
+            self.assertEqual(rdata, bytes(32))
+
+            # 5) Large (>512B) read wrapping past UINT64_MAX must return
+            #    RP_RESP_ADDR_ERROR and zeroed data.
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 7107, 0, 1, addr=0xfffffffffffffe00, length=1024,
+                stream_width=1024,
+            ))
+            rsp = _recv_pkt(conn)
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_ADDR_ERROR)
+            self.assertEqual(alen, 1024)
+            self.assertEqual(rdata, bytes(1024))
+
+            done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "remote-port-memory-slave,rp-adaptor0=rp0,rp-chan0=1",
+            ],
+            qtest, peer,
+        )
+
+
+    def test_iommu_scattered_gt64_pages_direct_ram_rw(self):
+        """Scattered VT-d DMA (>64 non-contiguous 4 KiB pages) with width=8 must stay on direct-RAM path."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+        self.require_device("intel-iommu")
+
+        iommu_ready = threading.Event()
+        peer_done = threading.Event()
+
+        dmar_base = 0xfed90000
+        dmar_gcmd = dmar_base + 0x18
+        dmar_rtaddr = dmar_base + 0x20
+        vtd_gcmd_srtp = 1 << 30
+        vtd_gcmd_te = 1 << 31
+
+        root_gpa = 0x100000
+        ctx_gpa = 0x101000
+        pml4_gpa = 0x102000
+        pdpt_gpa = 0x103000
+        pd_gpa = 0x104000
+        pt_gpa = 0x105000
+
+        # 70 non-contiguous 4 KiB pages (> RP_DMA_ZERO_COPY_MAX_SEGS = 64),
+        # spaced 8 KiB apart so none coalesce.
+        num_pages = 70
+        page_gpas = [0x200000 + i * 0x2000 for i in range(num_pages)]
+        total_len = num_pages * 4096
+        payload = bytes(((i * 37 + (i >> 8) * 13 + 5) & 0xff)
+                        for i in range(total_len))
+
+        def write64(qt, addr, val):
+            qt.writel(addr, val & 0xffffffff)
+            qt.writel(addr + 4, (val >> 32) & 0xffffffff)
+
+        def qtest(qt):
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)
+            for tbl in (root_gpa, ctx_gpa, pml4_gpa, pdpt_gpa, pd_gpa, pt_gpa):
+                qt.cmd(f"memset 0x{tbl:x} 0x1000 0x00")
+            write64(qt, root_gpa, ctx_gpa | 1)
+            write64(qt, root_gpa + 8, 0)
+            ctx_off = ctx_gpa + 0x20 * 16
+            write64(qt, ctx_off, pml4_gpa | 1)
+            write64(qt, ctx_off + 8, 2 | (1 << 8))
+            write64(qt, pml4_gpa, pdpt_gpa | 0x3)
+            write64(qt, pdpt_gpa, pd_gpa | 0x3)
+            write64(qt, pd_gpa, pt_gpa | 0x3)
+            for idx, gpa in enumerate(page_gpas):
+                write64(qt, pt_gpa + idx * 8, gpa | 0x3)
+            write64(qt, dmar_rtaddr, root_gpa)
+            qt.writel(dmar_gcmd, vtd_gcmd_srtp)
+            qt.writel(dmar_gcmd, vtd_gcmd_srtp | vtd_gcmd_te)
+            iommu_ready.set()
+            self.assertTrue(peer_done.wait(timeout=10))
+            # Spot-check first, 65th, and last scattered guest pages directly.
+            for idx in (0, 64, num_pages - 1):
+                got = bytes.fromhex(
+                    qt.cmd(f"read 0x{page_gpas[idx]:x} 0x10").split()[-1][2:]
+                )
+                exp = payload[idx * 4096:idx * 4096 + 16]
+                self.assertEqual(got, exp)
+
+        def peer(conn):
+            self.assertTrue(iommu_ready.wait(timeout=6))
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 9301, 0, RP_PCI_DEV_DMA,
+                addr=0x0, length=total_len, stream_width=total_len,
+                width=8, data=payload,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 9302, 0, RP_PCI_DEV_DMA,
+                addr=0x0, length=total_len, stream_width=total_len,
+                width=8,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(alen, total_len)
+            self.assertEqual(rdata, payload)
+            peer_done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "intel-iommu,id=iommu0",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4",
+            ],
+            qtest, peer,
+        )
+        self.assertTrue(peer_done.is_set())
+
+
+    def test_iommu_scattered_gt128_pages_direct_ram_read(self):
+        """Scattered VT-d DMA read (>128 non-contiguous 4 KiB pages) with width=1 exercises RPDmaReadMap growth."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-pci-device")
+        self.require_device("intel-iommu")
+
+        iommu_ready = threading.Event()
+        peer_done = threading.Event()
+
+        dmar_base = 0xfed90000
+        dmar_gcmd = dmar_base + 0x18
+        dmar_rtaddr = dmar_base + 0x20
+        vtd_gcmd_srtp = 1 << 30
+        vtd_gcmd_te = 1 << 31
+
+        root_gpa = 0x100000
+        ctx_gpa = 0x101000
+        pml4_gpa = 0x102000
+        pdpt_gpa = 0x103000
+        pd_gpa = 0x104000
+        pt_gpa = 0x105000
+
+        # 130 non-contiguous 4 KiB pages (>64 and >128 to exercise multiple
+        # RPDmaReadMap reallocations), spaced 8 KiB apart so none coalesce.
+        num_pages = 130
+        page_gpas = [0x200000 + i * 0x2000 for i in range(num_pages)]
+        total_len = num_pages * 4096
+        payload = bytes(((i * 29 + (i >> 8) * 17 + 3) & 0xff)
+                        for i in range(total_len))
+
+        def write64(qt, addr, val):
+            qt.writel(addr, val & 0xffffffff)
+            qt.writel(addr + 4, (val >> 32) & 0xffffffff)
+
+        def qtest(qt):
+            qt.pci_cfg_writew(0, 4, 0, 0x04, 0x0004)
+            for tbl in (root_gpa, ctx_gpa, pml4_gpa, pdpt_gpa, pd_gpa, pt_gpa):
+                qt.cmd(f"memset 0x{tbl:x} 0x1000 0x00")
+            write64(qt, root_gpa, ctx_gpa | 1)
+            write64(qt, root_gpa + 8, 0)
+            ctx_off = ctx_gpa + 0x20 * 16
+            write64(qt, ctx_off, pml4_gpa | 1)
+            write64(qt, ctx_off + 8, 2 | (1 << 8))
+            write64(qt, pml4_gpa, pdpt_gpa | 0x3)
+            write64(qt, pdpt_gpa, pd_gpa | 0x3)
+            write64(qt, pd_gpa, pt_gpa | 0x3)
+            for idx, gpa in enumerate(page_gpas):
+                write64(qt, pt_gpa + idx * 8, gpa | 0x3)
+            write64(qt, dmar_rtaddr, root_gpa)
+            qt.writel(dmar_gcmd, vtd_gcmd_srtp)
+            qt.writel(dmar_gcmd, vtd_gcmd_srtp | vtd_gcmd_te)
+            iommu_ready.set()
+            self.assertTrue(peer_done.wait(timeout=10))
+
+        def peer(conn):
+            self.assertTrue(iommu_ready.wait(timeout=6))
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_WRITE, 9311, 0, RP_PCI_DEV_DMA,
+                addr=0x0, length=total_len, stream_width=total_len,
+                width=8, data=payload,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, _, _, _, _, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+
+            # width=1 across 130 scattered pages: stays on zero-copy writev
+            # direct-RAM path instead of falling back to 532,480 slow beats.
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 9312, 0, RP_PCI_DEV_DMA,
+                addr=0x0, length=total_len, stream_width=total_len,
+                width=1,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_OK)
+            self.assertEqual(alen, total_len)
+            self.assertEqual(rdata, payload)
+            peer_done.set()
+
+        self._run_with_qtest_and_peer(
+            [
+                "-device", "intel-iommu,id=iommu0",
+                "-device", "remote-port-pci-device,rp-adaptor0=rp0,addr=0x4",
+            ],
+            qtest, peer,
+        )
+        self.assertTrue(peer_done.is_set())
     def test_pci_remote_cap_drops_overlapping_remote_cap(self):
         """Overlapping remote-to-remote PCI capabilities must be dropped from the exposed cap chain."""
         self.require_device("remote-port")
@@ -11288,6 +11899,116 @@ class RemotePortTest(QemuSystemTest):
             for p in (rp_sock, qmp_sock):
                 if os.path.exists(p):
                     os.unlink(p)
+
+    def test_malformed_large_dma_read_no_heap_spike(self):
+        """Malformed large DMA reads must stream zeros via rp_write_hdr_and_zeros."""
+        self.require_device("remote-port")
+        self.require_device("remote-port-memory-slave")
+
+        def get_hwm_kb(pid):
+            with open(f"/proc/{pid}/status", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmHWM:"):
+                        return int(line.split()[1])
+            return 0
+
+        rp_sock = self._sock_path(f"rp-large-err-{time.monotonic_ns()}.sock")
+        proc = subprocess.Popen([
+            self.qemu_bin, "-M", "q35", "-accel", "qtest",
+            "-display", "none", "-nodefaults",
+            "-chardev", f"socket,id=rpc,path={rp_sock},server=on,wait=off",
+            "-device", "remote-port,id=rp0,chrdev-id=rpc",
+            "-device", "remote-port-memory-slave,rp-adaptor0=rp0,rp-chan0=1",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        conn = None
+        try:
+            deadline = time.monotonic() + 5
+            while not os.path.exists(rp_sock) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.settimeout(10)
+            conn.connect(rp_sock)
+            self.assertEqual(_recv_pkt(conn)[0], RP_CMD_HELLO)
+            _send_hello(conn)
+
+            # Warm up once with a small DMA read so baseline VmHWM is settled.
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 9400, 0, 1, addr=0x0, length=4, stream_width=4,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            hwm_before = get_hwm_kb(proc.pid)
+            self.assertGreater(hwm_before, 0)
+
+            # 1) Invalid non-pow2 width=3 on a 32 MiB DMA read.
+            # Without the fix, rp_memory_slave_dma_rw() allocates and zeroes a
+            # 32 MiB heap_data buffer in addition to any pending_tx buffer
+            # (~60 MiB VmHWM spike). With rp_write_hdr_and_zeros(), no
+            # heap_data buffer is allocated (<= 32 MiB + minor overhead).
+            big_len = 32 * 1024 * 1024
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 9401, 0, 1, addr=0x0, length=big_len,
+                stream_width=big_len, width=3,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_BUS_GENERIC_ERROR)
+            self.assertEqual(alen, big_len)
+            self.assertEqual(rdata, bytes(big_len))
+
+            hwm_after = get_hwm_kb(proc.pid)
+            self.assertLess(
+                hwm_after - hwm_before, 40 * 1024,
+                f"VmHWM spiked by {hwm_after - hwm_before} KiB "
+                f"(before={hwm_before}, after={hwm_after})",
+            )
+
+            # 2) 64-bit address wraparound on a large (128 KiB > 64 KiB
+            #    rp_zero_buf) DMA read exercises multi-chunk zero streaming.
+            wrap_len = 128 * 1024
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 9402, 0, 1, addr=0xfffffffffffe0001,
+                length=wrap_len, stream_width=wrap_len,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_ADDR_ERROR)
+            self.assertEqual(alen, wrap_len)
+            self.assertEqual(rdata, bytes(wrap_len))
+
+            # 3) Zero stream_width with width=0 on a 32 MiB DMA read must also
+            #    hit the zero-alloc error path instead of g_malloc(big_len).
+            hwm_before_sw0 = get_hwm_kb(proc.pid)
+            conn.sendall(_pack_busaccess_ext(
+                RP_CMD_READ, 9403, 0, 1, addr=0x0, length=big_len,
+                stream_width=0, width=0,
+            ))
+            rsp = _recv_pkt(conn)
+            self.assertIsNotNone(rsp)
+            _, attrs, _, alen, _, _, rdata, _ = _unpack_busaccess_ext(rsp[5])
+            self.assertEqual((attrs >> 8) & 0xf, RP_RESP_BUS_GENERIC_ERROR)
+            self.assertEqual(alen, big_len)
+            self.assertEqual(rdata, bytes(big_len))
+
+            hwm_after_sw0 = get_hwm_kb(proc.pid)
+            self.assertLess(
+                hwm_after_sw0 - hwm_before_sw0, 40 * 1024,
+                f"VmHWM spiked by {hwm_after_sw0 - hwm_before_sw0} KiB "
+                f"(before={hwm_before_sw0}, after={hwm_after_sw0})",
+            )
+        finally:
+            if conn:
+                conn.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            if os.path.exists(rp_sock):
+                os.unlink(rp_sock)
 
 if __name__ == "__main__":
     QemuSystemTest.main()

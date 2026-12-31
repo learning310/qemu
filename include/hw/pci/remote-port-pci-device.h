@@ -69,6 +69,7 @@ struct RemotePortPCIDevice {
 
     bool remote_config;
     bool snoop_config;
+    bool posted_writes;
     bool use_rp_requester_id;
     bool reset_asserted;
     bool boot_reset_done;

@@ -7,6 +7,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "qemu/main-loop.h"
 #include "hw/core/qdev.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
@@ -18,15 +19,20 @@
 
 static uint8_t tx_buf[256];
 static size_t tx_len;
+static unsigned int alloc_slot_calls;
+static unsigned int restart_sync_calls;
 static RemotePortRespSlot *active_slot;
 static struct rp_peer_state *active_peer;
 static bool corrupt_read_rsp_data_offset;
 static unsigned int tx_calls;
 static bool gpio_drop_sync_resp;
+static bool rp_write_fail_once;
 static void (*wait_slot_hook)(RemotePort *s, RemotePortRespSlot *slot);
 static void (*wait_hello_hook)(RemotePort *s);
 static void (*new_id_hook)(RemotePort *s);
 static void (*rp_write_hook)(RemotePort *s, const void *buf, size_t count);
+static void (*rp_process_hook)(RemotePort *s);
+static int64_t mock_vmclk;
 
 void memory_region_init_io(MemoryRegion *mr,
                            Object *owner,
@@ -91,6 +97,7 @@ RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id)
 {
     RemotePortRespSlot *slot = NULL;
 
+    alloc_slot_calls++;
     if (!s->dev_state[dev]) {
         s->dev_state[dev] = g_new0(RemotePortDevState, 1);
     }
@@ -103,6 +110,7 @@ RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id)
     g_assert_nonnull(slot);
 
     rp_dpkt_alloc(&slot->rsp, sizeof(slot->rsp.pkt->busaccess_ext_base) + 64);
+    slot->session_gen = s->rsp_session_gen;
     slot->id = id;
     slot->used = true;
     slot->valid = false;
@@ -110,18 +118,24 @@ RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id)
     return slot;
 }
 
-RemotePortRespSlot *rp_dev_wait_slot(RemotePort *s, RemotePortRespSlot *slot)
+RemotePortRespSlot *rp_dev_wait_slot(RemotePort *s, RemotePortRespSlot *slot,
+                                     uint64_t session_gen)
 {
     if (wait_slot_hook) {
         void (*hook)(RemotePort *s, RemotePortRespSlot *slot) = wait_slot_hook;
         wait_slot_hook = NULL;
         hook(s, slot);
     }
+    if (!slot || s->rsp_session_gen != session_gen ||
+        slot->session_gen != session_gen) {
+        return NULL;
+    }
     return slot;
 }
 
 void rp_restart_sync_timer(RemotePort *s)
 {
+    restart_sync_calls++;
 }
 
 bool rp_wait_hello(RemotePort *s)
@@ -136,11 +150,14 @@ bool rp_wait_hello(RemotePort *s)
 
 int64_t rp_normalized_vmclk(RemotePort *s)
 {
-    return 0;
+    return mock_vmclk;
 }
 
 void rp_process(RemotePort *s)
 {
+    if (rp_process_hook) {
+        rp_process_hook(s);
+    }
 }
 
 struct rp_peer_state *rp_get_peer(RemotePort *s)
@@ -162,6 +179,10 @@ ssize_t rp_write(RemotePort *s, const void *buf, size_t count)
 {
     if (rp_write_hook) {
         rp_write_hook(s, buf, count);
+    }
+    if (rp_write_fail_once) {
+        rp_write_fail_once = false;
+        return -1;
     }
 
     g_assert_cmpuint(count, <=, sizeof(tx_buf));
@@ -201,7 +222,8 @@ ssize_t rp_write(RemotePort *s, const void *buf, size_t count)
         in.clk = req.busaccess.timestamp;
         in.addr = req.busaccess.addr;
         in.attr = req.busaccess.attributes & RP_BUS_ATTR_EXT_BASE;
-        in.size = corrupt_read_rsp_data_offset ? req.busaccess.len : 0;
+        in.size = (req.hdr.cmd == RP_CMD_read ||
+                   corrupt_read_rsp_data_offset) ? req.busaccess.len : 0;
 
         rp_encode_busaccess(peer, &active_slot->rsp.pkt->busaccess_ext_base,
                             &in);
@@ -455,6 +477,71 @@ static void test_read_resp_invalid_data_offset_returns_error(void)
         g_free(rp->dev_state[0]);
         rp->dev_state[0] = NULL;
     }
+    object_unref(rp_obj);
+}
+
+static void test_posted_writes_memory_master(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    Object *mm_obj = object_new(TYPE_REMOTE_PORT_MEMORY_MASTER);
+    RemotePortMemoryMaster *s = REMOTE_PORT_MEMORY_MASTER(mm_obj);
+    struct rp_pkt pkt = {0};
+    uint64_t val = 0;
+    MemTxResult ret;
+
+    active_peer = NULL;
+    active_slot = NULL;
+    object_property_add_child(object_get_root(), "rp-posted", rp_obj);
+    object_property_set_link(mm_obj, "rp-adaptor0", rp_obj, &error_abort);
+    object_property_set_uint(mm_obj, "rp-chan0", 0, &error_abort);
+    object_property_set_uint(mm_obj, "map-num", 1, &error_abort);
+    object_property_set_uint(mm_obj, "map-offset", 0x200000, &error_abort);
+    object_property_set_uint(mm_obj, "map-size", 0x1000, &error_abort);
+    object_property_set_bool(mm_obj, "relative", true, &error_abort);
+    object_property_set_bool(mm_obj, "posted-writes", true, &error_abort);
+
+    DEVICE_GET_CLASS(mm_obj)->realize(DEVICE(mm_obj), &error_abort);
+
+    /* Posted write must set RP_PKT_FLAGS_posted and skip slot/sync timer. */
+    alloc_slot_calls = 0;
+    restart_sync_calls = 0;
+    tx_len = 0;
+    ret = s->mmaps[0].iomem.ops->write_with_attrs(&s->mmaps[0], 0x10,
+                                                  0x12345678, 4,
+                                                  MEMTXATTRS_UNSPECIFIED);
+    g_assert_cmpint(ret, ==, MEMTX_OK);
+    g_assert_cmpuint(alloc_slot_calls, ==, 0);
+    g_assert_cmpuint(restart_sync_calls, ==, 0);
+    memcpy(&pkt, tx_buf, MIN(tx_len, sizeof(pkt)));
+    rp_decode_hdr(&pkt);
+    g_assert_cmpuint(pkt.hdr.cmd, ==, RP_CMD_write);
+    g_assert_true(pkt.hdr.flags & RP_PKT_FLAGS_posted);
+
+    /* Read must still be non-posted, allocate a slot, and roll sync timer. */
+    alloc_slot_calls = 0;
+    restart_sync_calls = 0;
+    tx_len = 0;
+    ret = s->mmaps[0].iomem.ops->read_with_attrs(&s->mmaps[0], 0x10, &val, 4,
+                                                 MEMTXATTRS_UNSPECIFIED);
+    g_assert_cmpint(ret, ==, MEMTX_OK);
+    g_assert_cmpuint(alloc_slot_calls, ==, 1);
+    g_assert_cmpuint(restart_sync_calls, ==, 1);
+    memcpy(&pkt, tx_buf, MIN(tx_len, sizeof(pkt)));
+    rp_decode_hdr(&pkt);
+    g_assert_cmpuint(pkt.hdr.cmd, ==, RP_CMD_read);
+    g_assert_false(pkt.hdr.flags & RP_PKT_FLAGS_posted);
+
+    DEVICE_GET_CLASS(mm_obj)->unrealize(DEVICE(mm_obj));
+    g_free((char *)s->mmaps[0].iomem.name);
+    active_slot = NULL;
+    if (rp->dev_state[0]) {
+        g_free(rp->dev_state[0]->rsp_queue[0].rsp.pkt);
+        g_free(rp->dev_state[0]);
+        rp->dev_state[0] = NULL;
+    }
+    object_unref(mm_obj);
+    object_unparent(rp_obj);
     object_unref(rp_obj);
 }
 
@@ -1007,6 +1094,224 @@ static void test_gpio_reentrant_write_does_not_deadlock(void)
     object_unref(rp_obj);
 }
 
+typedef struct PostedPumpState {
+    unsigned int process_calls;
+    uint32_t peer_id;
+    bool disconnect_peer;
+} PostedPumpState;
+
+static PostedPumpState *posted_pump_state;
+
+static void posted_pump_process_hook(RemotePort *s)
+{
+    PostedPumpState *st = posted_pump_state;
+
+    g_assert_nonnull(st);
+    st->process_calls++;
+    qatomic_store_release(&s->rx_queue.rpos,
+                          qatomic_load_acquire(&s->rx_queue.wpos));
+    if (st->disconnect_peer) {
+        qatomic_set(&s->peer_disconnected, true);
+        return;
+    }
+    st->peer_id = rp_new_id(s);
+    mock_vmclk = 200;
+}
+
+static void test_posted_writes_pump_ordering(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    struct rp_peer_state peer = {0};
+    RPMemoryTransaction tr = {
+        .rw = true,
+        .posted = true,
+        .addr = 0x40,
+        .size = 4,
+        .attr = MEMTXATTRS_UNSPECIFIED,
+        .data.u64 = 0x11223344,
+    };
+    PostedPumpState st = {0};
+    struct rp_pkt pkt = {0};
+    MemTxResult ret;
+
+    active_peer = &peer;
+    active_slot = NULL;
+    posted_pump_state = &st;
+    rp_process_hook = posted_pump_process_hook;
+
+    /* Case 1: Without BQL held, posted write must not call rp_process(). */
+    g_assert_false(bql_locked());
+    qatomic_store_release(&rp->rx_queue.rpos, 0);
+    qatomic_store_release(&rp->rx_queue.wpos, 1);
+    mock_vmclk = 100;
+    tx_calls = 0;
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_OK);
+    g_assert_cmpuint(st.process_calls, ==, 0);
+    g_assert_cmpuint(tx_calls, ==, 1);
+
+    /*
+     * Case 2: With BQL held and queued peer work, rp_process() must run before
+     * allocating the posted write's packet id and sampling vmclk.
+     */
+    rust_bql_mock_lock();
+    g_assert_true(bql_locked());
+    memset(&st, 0, sizeof(st));
+    rp->current_id = 0;
+    mock_vmclk = 100;
+    qatomic_store_release(&rp->rx_queue.rpos, 0);
+    qatomic_store_release(&rp->rx_queue.wpos, 1);
+    tx_len = 0;
+    tx_calls = 0;
+
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_OK);
+    g_assert_cmpuint(st.process_calls, ==, 1);
+    g_assert_cmpuint(tx_calls, ==, 1);
+    memcpy(&pkt, tx_buf, MIN(tx_len, sizeof(pkt)));
+    rp_decode_hdr(&pkt);
+    rp_decode_payload(&pkt);
+    g_assert_cmpuint(st.peer_id, ==, 1);
+    g_assert_cmpuint(pkt.hdr.id, ==, 2);
+    g_assert_cmpuint(pkt.busaccess.timestamp, ==, 200);
+
+    /*
+     * Case 3: If rp_process() observes peer disconnect, posted write must
+     * abort instead of writing to the disconnected channel.
+     */
+    memset(&st, 0, sizeof(st));
+    st.disconnect_peer = true;
+    qatomic_store_release(&rp->rx_queue.rpos, 1);
+    qatomic_store_release(&rp->rx_queue.wpos, 2);
+    tx_calls = 0;
+
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_ERROR);
+    g_assert_cmpuint(st.process_calls, ==, 1);
+    g_assert_cmpuint(tx_calls, ==, 0);
+
+    rp_process_hook = NULL;
+    posted_pump_state = NULL;
+    mock_vmclk = 0;
+    active_peer = NULL;
+    object_unref(rp_obj);
+}
+
+static void test_non_posted_bql_guard(void)
+{
+    Object *rp_obj;
+    RemotePort *rp;
+    struct rp_peer_state peer = {0};
+    RemotePortRespSlot slot = {0};
+    RPMemoryTransaction tr = {
+        .rw = true,
+        .posted = false,
+        .addr = 0x40,
+        .size = 4,
+        .attr = MEMTXATTRS_UNSPECIFIED,
+        .data.u64 = 0x11223344,
+    };
+    PostedPumpState st = {0};
+    MemTxResult ret;
+
+    if (!g_test_subprocess()) {
+        g_test_trap_subprocess(NULL, 0, 0);
+        g_test_trap_assert_passed();
+        return;
+    }
+
+    rp_obj = object_new(TYPE_REMOTE_PORT);
+    rp = REMOTE_PORT(rp_obj);
+    active_peer = &peer;
+    active_slot = &slot;
+    posted_pump_state = &st;
+    rp_process_hook = posted_pump_process_hook;
+
+    /* Without BQL held, non-posted access must not call rp_process(). */
+    g_assert_false(bql_locked());
+    qatomic_store_release(&rp->rx_queue.rpos, 0);
+    qatomic_store_release(&rp->rx_queue.wpos, 1);
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_OK);
+    g_assert_cmpuint(st.process_calls, ==, 0);
+
+    /* With BQL held, non-posted access drains queued peer work via rp_process(). */
+    rust_bql_mock_lock();
+    g_assert_true(bql_locked());
+    qatomic_store_release(&rp->rx_queue.rpos, 0);
+    qatomic_store_release(&rp->rx_queue.wpos, 1);
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_OK);
+    g_assert_cmpuint(st.process_calls, ==, 1);
+
+    rp_process_hook = NULL;
+    posted_pump_state = NULL;
+    active_slot = NULL;
+    active_peer = NULL;
+    rp_dpkt_free(&slot.rsp);
+    object_unref(rp_obj);
+}
+
+static void test_posted_writes_nested_no_reorder(void)
+{
+    Object *rp_obj;
+    RemotePort *rp;
+    struct rp_peer_state peer = {0};
+    RPMemoryTransaction tr = {
+        .rw = true,
+        .posted = true,
+        .addr = 0x40,
+        .size = 4,
+        .attr = MEMTXATTRS_UNSPECIFIED,
+        .data.u64 = 0x55667788,
+    };
+    PostedPumpState st = {0};
+    MemTxResult ret;
+
+    if (!g_test_subprocess()) {
+        g_test_trap_subprocess(NULL, 0, 0);
+        g_test_trap_assert_passed();
+        return;
+    }
+
+    rp_obj = object_new(TYPE_REMOTE_PORT);
+    rp = REMOTE_PORT(rp_obj);
+    active_peer = &peer;
+    active_slot = NULL;
+    posted_pump_state = &st;
+    rp_process_hook = posted_pump_process_hook;
+
+    rust_bql_mock_lock();
+    g_assert_true(bql_locked());
+
+    /*
+     * When already executing inside rp_process() (process_depth > 0), a nested
+     * posted write must NOT pump subsequent queued peer packets ahead of itself.
+     */
+    qatomic_set(&rp->rx_queue.process_depth, 1);
+    qatomic_store_release(&rp->rx_queue.rpos, 0);
+    qatomic_store_release(&rp->rx_queue.wpos, 2);
+    tx_calls = 0;
+
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_OK);
+    g_assert_cmpuint(st.process_calls, ==, 0);
+    g_assert_cmpuint(tx_calls, ==, 1);
+
+    /* Outside rp_process() (process_depth == 0), pumping still occurs. */
+    qatomic_set(&rp->rx_queue.process_depth, 0);
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_OK);
+    g_assert_cmpuint(st.process_calls, ==, 1);
+    g_assert_cmpuint(tx_calls, ==, 2);
+
+    rp_process_hook = NULL;
+    posted_pump_state = NULL;
+    active_peer = NULL;
+    object_unref(rp_obj);
+}
+
 static void gpio_clear_hello_hook(RemotePort *s)
 {
     qatomic_store_release(&s->hello_received, false);
@@ -1088,6 +1393,66 @@ static void test_gpio_no_posted_send_on_hello_clear_after_unlock(void)
     object_unref(rp_obj);
 }
 
+static void test_non_posted_nested_no_reorder(void)
+{
+    Object *rp_obj;
+    RemotePort *rp;
+    struct rp_peer_state peer = {0};
+    RemotePortRespSlot slot = {0};
+    RPMemoryTransaction tr = {
+        .rw = true,
+        .posted = false,
+        .addr = 0x40,
+        .size = 4,
+        .attr = MEMTXATTRS_UNSPECIFIED,
+        .data.u64 = 0x11223344,
+    };
+    PostedPumpState st = {0};
+    MemTxResult ret;
+
+    if (!g_test_subprocess()) {
+        g_test_trap_subprocess(NULL, 0, 0);
+        g_test_trap_assert_passed();
+        return;
+    }
+
+    rp_obj = object_new(TYPE_REMOTE_PORT);
+    rp = REMOTE_PORT(rp_obj);
+    active_peer = &peer;
+    active_slot = &slot;
+    posted_pump_state = &st;
+    rp_process_hook = posted_pump_process_hook;
+
+    rust_bql_mock_lock();
+    g_assert_true(bql_locked());
+
+    /*
+     * When already executing inside rp_process() (process_depth > 0), a nested
+     * non-posted access must NOT re-enter rp_process() and drain subsequent
+     * queued peer packets before the outer handler returns.
+     */
+    qatomic_set(&rp->rx_queue.process_depth, 1);
+    qatomic_store_release(&rp->rx_queue.rpos, 0);
+    qatomic_store_release(&rp->rx_queue.wpos, 2);
+
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_OK);
+    g_assert_cmpuint(st.process_calls, ==, 0);
+
+    /* Outside rp_process() (process_depth == 0), draining still occurs. */
+    qatomic_set(&rp->rx_queue.process_depth, 0);
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_OK);
+    g_assert_cmpuint(st.process_calls, ==, 1);
+
+    rp_process_hook = NULL;
+    posted_pump_state = NULL;
+    active_slot = NULL;
+    active_peer = NULL;
+    rp_dpkt_free(&slot.rsp);
+    object_unref(rp_obj);
+}
+
 static void test_proto_dpkt_is_valid_min_hdr_size(void)
 {
     RemotePortDynPkt dpkt = {0};
@@ -1106,6 +1471,209 @@ static void test_proto_dpkt_is_valid_min_hdr_size(void)
     rp_dpkt_free(&dpkt);
 }
 
+static RemotePortRespSlot *reused_slot_after_reconnect;
+
+static void reconnect_reuse_slot_write_hook(RemotePort *s,
+                                            const void *buf, size_t count)
+{
+    RemotePortRespSlot *slot0 = &s->dev_state[0]->rsp_queue[0];
+
+    /* Simulate rp_reset_session_for_reconnect() advancing gen and clearing slot 0 */
+    s->rsp_session_gen++;
+    slot0->used = false;
+    slot0->valid = false;
+
+    /* Simulate a new-session transaction reusing slot 0 with id=0x777 */
+    reused_slot_after_reconnect = rp_dev_alloc_slot(s, 0, 0x777);
+    g_assert_true(reused_slot_after_reconnect == slot0);
+    rp_write_fail_once = true;
+}
+
+static void test_reconnect_stale_slot_done_does_not_clobber_reused_slot(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    struct rp_peer_state peer = {0};
+    RPMemoryTransaction tr = {
+        .rw = true,
+        .addr = 0x40,
+        .size = 4,
+        .attr = MEMTXATTRS_UNSPECIFIED,
+        .data.u64 = 0x11223344,
+    };
+    MemTxResult ret;
+
+    active_peer = &peer;
+    reused_slot_after_reconnect = NULL;
+    rp_write_hook = reconnect_reuse_slot_write_hook;
+
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_ERROR);
+    g_assert_nonnull(reused_slot_after_reconnect);
+
+    /* Stale caller's rp_resp_slot_done() must NOT clobber the new session's slot. */
+    g_assert_true(reused_slot_after_reconnect->used);
+    g_assert_cmpuint(reused_slot_after_reconnect->id, ==, 0x777);
+
+    rp_write_hook = NULL;
+    active_peer = NULL;
+    active_slot = NULL;
+    if (rp->dev_state[0]) {
+        g_free(rp->dev_state[0]->rsp_queue[0].rsp.pkt);
+        g_free(rp->dev_state[0]);
+        rp->dev_state[0] = NULL;
+    }
+    object_unref(rp_obj);
+}
+
+static void reconnect_reuse_slot_wait_hook(RemotePort *s,
+                                           RemotePortRespSlot *slot)
+{
+    struct rp_encode_busaccess_in in = {
+        .cmd = RP_CMD_write,
+        .id = 0x888,
+        .dev = 0,
+        .flags = RP_PKT_FLAGS_response,
+    };
+
+    /* Simulate rp_reset_session_for_reconnect() advancing gen and clearing slot 0 */
+    s->rsp_session_gen++;
+    slot->used = false;
+    slot->valid = false;
+
+    /* Simulate a new-session transaction reusing slot 0 and receiving a response */
+    reused_slot_after_reconnect = rp_dev_alloc_slot(s, 0, 0x888);
+    g_assert_true(reused_slot_after_reconnect == slot);
+    rp_encode_busaccess(rp_get_peer(s),
+                        &reused_slot_after_reconnect->rsp.pkt->busaccess_ext_base,
+                        &in);
+    rp_decode_hdr(reused_slot_after_reconnect->rsp.pkt);
+    rp_decode_payload(reused_slot_after_reconnect->rsp.pkt);
+    reused_slot_after_reconnect->valid = true;
+}
+
+static void test_reconnect_stale_wait_slot_rejects_reused_slot(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    struct rp_peer_state peer = {0};
+    RPMemoryTransaction tr = {
+        .rw = true,
+        .addr = 0x40,
+        .size = 4,
+        .attr = MEMTXATTRS_UNSPECIFIED,
+        .data.u64 = 0x55667788,
+    };
+    MemTxResult ret;
+
+    active_peer = &peer;
+    reused_slot_after_reconnect = NULL;
+    wait_slot_hook = reconnect_reuse_slot_wait_hook;
+
+    /*
+     * Old caller's rp_dev_wait_slot() must reject the stale session_gen
+     * instead of tripping assert(rsp->pkt->hdr.id == in.id) or clobbering
+     * the new session's active slot.
+     */
+    ret = rp_mm_access_with_def_attr(rp, 0, &peer, &tr, true, 0, 0);
+    g_assert_cmpint(ret, ==, MEMTX_ERROR);
+    g_assert_nonnull(reused_slot_after_reconnect);
+    g_assert_true(reused_slot_after_reconnect->used);
+    g_assert_true(reused_slot_after_reconnect->valid);
+    g_assert_cmpuint(reused_slot_after_reconnect->id, ==, 0x888);
+
+    wait_slot_hook = NULL;
+    active_peer = NULL;
+    active_slot = NULL;
+    if (rp->dev_state[0]) {
+        g_free(rp->dev_state[0]->rsp_queue[0].rsp.pkt);
+        g_free(rp->dev_state[0]);
+        rp->dev_state[0] = NULL;
+    }
+    object_unref(rp_obj);
+}
+
+
+static Object *gpio_reset_race_obj;
+
+static void gpio_reset_and_redrive_same_val_hook(RemotePort *s,
+                                                 RemotePortRespSlot *slot)
+{
+    Object *gpio_obj = gpio_reset_race_obj;
+
+    g_assert_nonnull(gpio_obj);
+
+    /*
+     * Simulate session 1 disconnect + session 2 reconnect while the first
+     * non-posted GPIO send is blocked in rp_dev_wait_slot().
+     */
+    s->rsp_session_gen++;
+    slot->used = false;
+    slot->valid = false;
+    REMOTE_PORT_DEVICE_GET_CLASS(gpio_obj)->session_reset(
+        REMOTE_PORT_DEVICE(gpio_obj));
+
+    /*
+     * Simulate a post-reconnect caller driving the same level (1) before the
+     * unblocked thread re-acquires cache_lock. Because tx_active[0] is still
+     * true, this caller records desired[0] = 1 and relies on the active sender
+     * to transmit it to session 2.
+     */
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+}
+
+static void test_gpio_non_posted_reset_does_not_drop_same_val(void)
+{
+    Object *rp_obj = object_new(TYPE_REMOTE_PORT);
+    Object *gpio_obj = object_new(TYPE_REMOTE_PORT_GPIO);
+    RemotePort *rp = REMOTE_PORT(rp_obj);
+    RemotePortGPIO *rpg = REMOTE_PORT_GPIO(gpio_obj);
+
+    object_property_add_child(object_get_root(), "rp-gpio-reset-same-val",
+                              rp_obj);
+    qatomic_store_release(&rp->reset_done, true);
+    qatomic_store_release(&rp->hello_received, true);
+    rp->peer.caps.wire_posted_updates = true;
+    active_peer = NULL;
+    active_slot = NULL;
+    gpio_drop_sync_resp = false;
+    rp_write_hook = NULL;
+    wait_hello_hook = NULL;
+    new_id_hook = NULL;
+    tx_calls = 0;
+
+    object_property_set_link(gpio_obj, "rp-adaptor0", rp_obj, &error_abort);
+    object_property_set_uint(gpio_obj, "rp-chan0", 7, &error_abort);
+    object_property_set_uint(gpio_obj, "num-gpios", 1, &error_abort);
+    object_property_set_bool(gpio_obj, "posted-updates", false, &error_abort);
+    DEVICE_GET_CLASS(gpio_obj)->realize(DEVICE(gpio_obj), &error_abort);
+
+    gpio_reset_race_obj = gpio_obj;
+    wait_slot_hook = gpio_reset_and_redrive_same_val_hook;
+
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(gpio_obj), 0), 1);
+
+    wait_slot_hook = NULL;
+    gpio_reset_race_obj = NULL;
+
+    /*
+     * Both the initial session-1 attempt and the post-reset session-2 update
+     * must be transmitted, and cache[0] must reflect the acked session-2 level.
+     */
+    g_assert_cmpuint(tx_calls, ==, 2);
+    g_assert_cmpint(qatomic_read(&rpg->cache[0]), ==, 1);
+
+    DEVICE_GET_CLASS(gpio_obj)->unrealize(DEVICE(gpio_obj));
+    if (rp->dev_state[7]) {
+        g_free(rp->dev_state[7]->rsp_queue[0].rsp.pkt);
+        g_free(rp->dev_state[7]);
+        rp->dev_state[7] = NULL;
+    }
+    object_unref(gpio_obj);
+    object_unparent(rp_obj);
+    object_unref(rp_obj);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1120,6 +1688,8 @@ int main(int argc, char **argv)
                     test_read_resp_invalid_data_offset_returns_error);
     g_test_add_func("/remote-port/memory-master/zero-map-num-rejects-re-realize",
                     test_zero_map_num_rejects_re_realize);
+    g_test_add_func("/remote-port/memory-master/posted-writes",
+                    test_posted_writes_memory_master);
     g_test_add_func("/remote-port/proto/process-caps-reentrant",
                     test_process_caps_reentrant);
     g_test_add_func("/remote-port/proto/zero-len-invalid-data-offset",
@@ -1148,6 +1718,21 @@ int main(int argc, char **argv)
                     test_gpio_no_send_or_cache_before_hello);
     g_test_add_func("/remote-port/gpio/no-posted-send-on-hello-clear-after-unlock",
                     test_gpio_no_posted_send_on_hello_clear_after_unlock);
+    g_test_add_func("/remote-port/memory-master/posted-writes-pump-ordering",
+                    test_posted_writes_pump_ordering);
+    g_test_add_func("/remote-port/memory-master/non-posted-bql-guard",
+                    test_non_posted_bql_guard);
+    g_test_add_func("/remote-port/memory-master/non-posted-nested-no-reorder",
+                    test_non_posted_nested_no_reorder);
+    g_test_add_func("/remote-port/memory-master/posted-writes-nested-no-reorder",
+                    test_posted_writes_nested_no_reorder);
+
+    g_test_add_func("/remote-port/memory-master/reconnect-stale-slot-done",
+                    test_reconnect_stale_slot_done_does_not_clobber_reused_slot);
+    g_test_add_func("/remote-port/memory-master/reconnect-stale-wait-slot",
+                    test_reconnect_stale_wait_slot_rejects_reused_slot);
+    g_test_add_func("/remote-port/gpio/non-posted-reset-same-val-not-dropped",
+                    test_gpio_non_posted_reset_does_not_drop_same_val);
 
     return g_test_run();
 }

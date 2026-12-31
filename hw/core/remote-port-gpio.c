@@ -128,9 +128,14 @@ static void rp_gpio_handler(void *opaque, int irq, int level)
         trace_remote_port_gpio_tx_interrupt(id, flags, s->rp_dev, 0, irq,
                                             send_val);
 
+        uint64_t slot_gen = 0;
+
         if (wait_resp) {
             rp_rsp_mutex_lock(s->rp);
             rsp_slot = rp_dev_alloc_slot(s->rp, s->rp_dev, id);
+            if (rsp_slot) {
+                slot_gen = rsp_slot->session_gen;
+            }
             rp_rsp_mutex_unlock(s->rp);
             if (!rsp_slot) {
                 qemu_mutex_lock(&s->cache_lock);
@@ -143,7 +148,7 @@ static void rp_gpio_handler(void *opaque, int irq, int level)
         if (rp_write(s->rp, (void *)&pkt, len) < 0) {
             if (wait_resp) {
                 rp_rsp_mutex_lock(s->rp);
-                rp_resp_slot_done(s->rp, rsp_slot);
+                rp_resp_slot_done(s->rp, rsp_slot, slot_gen);
                 rp_rsp_mutex_unlock(s->rp);
             }
             qemu_mutex_lock(&s->cache_lock);
@@ -162,34 +167,36 @@ static void rp_gpio_handler(void *opaque, int irq, int level)
             bool acked = false;
 
             rp_rsp_mutex_lock(s->rp);
-            rsp_slot = rp_dev_wait_slot(s->rp, rsp_slot);
-            if (rsp_slot->valid && rp_dpkt_is_valid(&rsp_slot->rsp)) {
-                assert(rsp_slot->rsp.pkt->hdr.id == id);
+            rsp_slot = rp_dev_wait_slot(s->rp, rsp_slot, slot_gen);
+            if (rsp_slot) {
+                if (rsp_slot->valid && rp_dpkt_is_valid(&rsp_slot->rsp)) {
+                    assert(rsp_slot->rsp.pkt->hdr.id == id);
 
-                if (rsp_slot->rsp.pkt->hdr.cmd != RP_CMD_interrupt) {
-                    qemu_log_mask(LOG_GUEST_ERROR,
-                                  "%s: Unexpected response cmd=%u (expected %u) "
-                                  "id=%u\n",
-                                  TYPE_REMOTE_PORT_GPIO,
-                                  rsp_slot->rsp.pkt->hdr.cmd,
-                                  RP_CMD_interrupt, id);
-                } else {
-                    intr = &rsp_slot->rsp.pkt->interrupt;
-                    trace_remote_port_gpio_rx_interrupt(intr->hdr.id,
-                        intr->hdr.flags, intr->hdr.dev, intr->vector,
-                        intr->line, intr->val);
-                    acked = true;
+                    if (rsp_slot->rsp.pkt->hdr.cmd != RP_CMD_interrupt) {
+                        qemu_log_mask(LOG_GUEST_ERROR,
+                                      "%s: Unexpected response cmd=%u "
+                                      "(expected %u) id=%u\n",
+                                      TYPE_REMOTE_PORT_GPIO,
+                                      rsp_slot->rsp.pkt->hdr.cmd,
+                                      RP_CMD_interrupt, id);
+                    } else {
+                        intr = &rsp_slot->rsp.pkt->interrupt;
+                        trace_remote_port_gpio_rx_interrupt(intr->hdr.id,
+                            intr->hdr.flags, intr->hdr.dev, intr->vector,
+                            intr->line, intr->val);
+                        acked = true;
+                    }
                 }
-            }
 
-            rp_resp_slot_done(s->rp, rsp_slot);
+                rp_resp_slot_done(s->rp, rsp_slot, slot_gen);
+            }
             rp_rsp_mutex_unlock(s->rp);
 
             qemu_mutex_lock(&s->cache_lock);
             if (acked && s->cache_gen[irq] == gen) {
                 s->cache[irq] = send_val;
             }
-            if (!acked && s->desired[irq] == send_val) {
+            if (!acked && s->cache_gen[irq] == gen && s->desired[irq] == send_val) {
                 s->tx_active[irq] = false;
                 qemu_mutex_unlock(&s->cache_lock);
                 return;

@@ -33,21 +33,178 @@
 #define RP_DMA_STACK_BUF_SIZE 512
 #define RP_DMA_ZERO_COPY_MAX_SEGS 64
 
+static bool rp_dma_width_valid(uint32_t width, uint32_t sw, uint32_t len)
+{
+    if (width == 0) {
+        return len == 0 || sw > 0;
+    }
+    if (!is_power_of_2(width)) {
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+    if (sw < len) {
+        return sw > 0 && (sw % width) == 0;
+    }
+    return true;
+}
+
+static bool rp_dma_addr_wraps(dma_addr_t addr, uint32_t sw, uint32_t len)
+{
+    dma_addr_t span;
+
+    if (!len || !sw) {
+        return false;
+    }
+    span = sw < len ? sw : len;
+    return (span - 1) > UINT64_MAX - addr;
+}
+
+/*
+ * Single-pass direct-RAM DMA read/write for legal non-zero AXI beat widths
+ * without byte enables or streaming. Translates [addr, addr + len) once and
+ * commits only if the entire range resolves to direct RAM; returns false with
+ * no side effects otherwise so the caller can fall back to process_data_slow().
+ */
+typedef struct RPDmaDirectSeg {
+    MemoryRegion *mr;
+    uint8_t *host;
+    size_t len;
+} RPDmaDirectSeg;
+
+static bool rp_dma_try_direct_ram_rw(AddressSpace *as, dma_addr_t addr,
+                                     uint8_t *buf, dma_addr_t len,
+                                     DMADirection dir, MemTxAttrs attrs)
+{
+    RPDmaDirectSeg stack_segs[RP_DMA_ZERO_COPY_MAX_SEGS];
+    RPDmaDirectSeg *segs = stack_segs;
+    size_t cap = ARRAY_SIZE(stack_segs);
+    bool is_write = (dir == DMA_DIRECTION_FROM_DEVICE);
+    size_t nsegs = 0;
+    dma_addr_t off = 0;
+    size_t i;
+
+    if (!len) {
+        return true;
+    }
+    if ((len - 1) > UINT64_MAX - addr || xen_enabled()) {
+        return false;
+    }
+
+    RCU_READ_LOCK_GUARD();
+    while (off < len) {
+        hwaddr l = len - off;
+        hwaddr xlat;
+        MemoryRegion *mr;
+        uint8_t *host;
+
+        mr = address_space_translate(as, addr + off, &xlat, &l,
+                                     is_write, attrs);
+        if (!l || !memory_access_is_direct(mr, is_write, attrs)) {
+            goto fail;
+        }
+
+        host = qemu_map_ram_ptr(mr->ram_block, xlat);
+        if (nsegs > 0 && segs[nsegs - 1].mr == mr &&
+            segs[nsegs - 1].host + segs[nsegs - 1].len == host) {
+            segs[nsegs - 1].len += l;
+            off += l;
+            continue;
+        }
+
+        if (nsegs >= cap) {
+            size_t new_cap = cap * 2;
+
+            if (segs == stack_segs) {
+                segs = g_new(RPDmaDirectSeg, new_cap);
+                memcpy(segs, stack_segs, nsegs * sizeof(*segs));
+            } else {
+                segs = g_renew(RPDmaDirectSeg, segs, new_cap);
+            }
+            cap = new_cap;
+        }
+        memory_region_ref(mr);
+        segs[nsegs].mr = mr;
+        segs[nsegs].host = host;
+        segs[nsegs].len = l;
+        nsegs++;
+        off += l;
+    }
+
+    dma_barrier(as, dir);
+    off = 0;
+    for (i = 0; i < nsegs; i++) {
+        if (is_write) {
+            memcpy(segs[i].host, buf + off, segs[i].len);
+            address_space_unmap(as, segs[i].host, segs[i].len, true,
+                                segs[i].len);
+        } else {
+            memcpy(buf + off, segs[i].host, segs[i].len);
+            memory_region_unref(segs[i].mr);
+        }
+        off += segs[i].len;
+    }
+    if (segs != stack_segs) {
+        g_free(segs);
+    }
+    return true;
+
+fail:
+    for (i = 0; i < nsegs; i++) {
+        memory_region_unref(segs[i].mr);
+    }
+    if (segs != stack_segs) {
+        g_free(segs);
+    }
+    return false;
+}
+
+#ifdef IOV_MAX
+#define RP_DMA_ZERO_COPY_MAX_READ_SEGS (IOV_MAX - 1)
+#else
+#define RP_DMA_ZERO_COPY_MAX_READ_SEGS 1023
+#endif
+
 typedef struct RPDmaReadMap {
-    struct iovec iov[1 + RP_DMA_ZERO_COPY_MAX_SEGS];
-    MemoryRegion *mrs[RP_DMA_ZERO_COPY_MAX_SEGS];
+    struct iovec stack_iov[1 + RP_DMA_ZERO_COPY_MAX_SEGS];
+    MemoryRegion *stack_mrs[RP_DMA_ZERO_COPY_MAX_SEGS];
+    struct iovec *iov;
+    MemoryRegion **mrs;
+    size_t cap;
     size_t nsegs;
 } RPDmaReadMap;
+
+static void rp_dma_unmap_direct_ram_read(RPDmaReadMap *map)
+{
+    size_t i;
+
+    for (i = 0; i < map->nsegs; i++) {
+        memory_region_unref(map->mrs[i]);
+    }
+    if (map->iov != map->stack_iov) {
+        g_free(map->iov);
+    }
+    if (map->mrs != map->stack_mrs) {
+        g_free(map->mrs);
+    }
+    map->iov = map->stack_iov;
+    map->mrs = map->stack_mrs;
+    map->cap = ARRAY_SIZE(map->stack_mrs);
+    map->nsegs = 0;
+}
 
 static bool rp_dma_map_direct_ram_read(AddressSpace *as, dma_addr_t addr,
                                        dma_addr_t len, MemTxAttrs attrs,
                                        RPDmaReadMap *map)
 {
     dma_addr_t off = 0;
-    size_t i;
 
+    map->iov = map->stack_iov;
+    map->mrs = map->stack_mrs;
+    map->cap = ARRAY_SIZE(map->stack_mrs);
     map->nsegs = 0;
-    if (!len || len > UINT64_MAX - addr || xen_enabled()) {
+    if (!len || (len - 1) > UINT64_MAX - addr || xen_enabled()) {
         return false;
     }
 
@@ -75,8 +232,25 @@ static bool rp_dma_map_direct_ram_read(AddressSpace *as, dma_addr_t addr,
             }
         }
 
-        if (map->nsegs >= RP_DMA_ZERO_COPY_MAX_SEGS) {
+        if (map->nsegs >= RP_DMA_ZERO_COPY_MAX_READ_SEGS) {
             goto fail;
+        }
+        if (map->nsegs >= map->cap) {
+            size_t new_cap = MIN(map->cap * 2,
+                                 (size_t)RP_DMA_ZERO_COPY_MAX_READ_SEGS);
+
+            if (map->iov == map->stack_iov) {
+                map->iov = g_new(struct iovec, 1 + new_cap);
+                memcpy(map->iov, map->stack_iov,
+                       (1 + map->nsegs) * sizeof(*map->iov));
+                map->mrs = g_new(MemoryRegion *, new_cap);
+                memcpy(map->mrs, map->stack_mrs,
+                       map->nsegs * sizeof(*map->mrs));
+            } else {
+                map->iov = g_renew(struct iovec, map->iov, 1 + new_cap);
+                map->mrs = g_renew(MemoryRegion *, map->mrs, new_cap);
+            }
+            map->cap = new_cap;
         }
         memory_region_ref(mr);
         map->mrs[map->nsegs] = mr;
@@ -90,24 +264,11 @@ static bool rp_dma_map_direct_ram_read(AddressSpace *as, dma_addr_t addr,
     return true;
 
 fail:
-    for (i = 0; i < map->nsegs; i++) {
-        memory_region_unref(map->mrs[i]);
-    }
-    map->nsegs = 0;
+    rp_dma_unmap_direct_ram_read(map);
     return false;
 }
 
-static void rp_dma_unmap_direct_ram_read(RPDmaReadMap *map)
-{
-    size_t i;
-
-    for (i = 0; i < map->nsegs; i++) {
-        memory_region_unref(map->mrs[i]);
-    }
-    map->nsegs = 0;
-}
-
-/* Slow path dealing with odd stuff like byte-enables.  */
+/* Slow path dealing with odd stuff like byte-enables, streaming, or beat width. */
 static MemTxResult process_data_slow(AddressSpace *as,
                                      struct rp_pkt *pkt,
                                      DMADirection dir,
@@ -119,6 +280,9 @@ static MemTxResult process_data_slow(AddressSpace *as,
     unsigned int len = pkt->busaccess.len;
     unsigned int byte_en_len = byte_en ? pkt->busaccess_ext_base.byte_enable_len : 0;
     unsigned int sw = pkt->busaccess.stream_width;
+    unsigned int width = pkt->busaccess.width;
+    unsigned int step;
+    bool is_stream;
     MemTxResult ret = MEMTX_OK;
 
     if (!len) {
@@ -132,48 +296,28 @@ static MemTxResult process_data_slow(AddressSpace *as,
         return MEMTX_ERROR;
     }
 
-    if (sw >= len) {
-        /* Incremental DMA: coalesce contiguous enabled byte runs.  */
-        i = 0;
-        while (i < len) {
-            unsigned int start;
+    is_stream = sw < len;
+    step = width ? width : (is_stream ? sw : len);
 
-            if (byte_en && !byte_en[i % byte_en_len]) {
-                i++;
-                continue;
-            }
-            start = i;
-            i++;
-            while (i < len && (!byte_en || byte_en[i % byte_en_len])) {
-                i++;
-            }
-            ret = dma_memory_rw(as, pkt->busaccess.addr + start,
-                                data + start, i - start, dir, attrs);
-            if (ret != MEMTX_OK) {
-                break;
-            }
-        }
-        return ret;
-    }
-
-    /* Streaming DMA: coalesce contiguous enabled byte runs within each beat. */
+    /* Coalesce contiguous enabled byte runs within each beat/stream window. */
     i = 0;
     while (i < len) {
         unsigned int start;
-        unsigned int beat_end;
+        unsigned int chunk_end;
+        dma_addr_t beat_addr;
 
         if (byte_en && !byte_en[i % byte_en_len]) {
             i++;
             continue;
         }
         start = i;
-        beat_end = MIN(len, i + (sw - (i % sw)));
+        chunk_end = i + MIN(len - i, step - (i % step));
         i++;
-        while (i < beat_end && (!byte_en || byte_en[i % byte_en_len])) {
+        while (i < chunk_end && (!byte_en || byte_en[i % byte_en_len])) {
             i++;
         }
-        ret = dma_memory_rw(as, pkt->busaccess.addr + (start % sw),
-                            data + start, i - start, dir, attrs);
+        beat_addr = pkt->busaccess.addr + (is_stream ? (start % sw) : start);
+        ret = dma_memory_rw(as, beat_addr, data + start, i - start, dir, attrs);
         if (ret != MEMTX_OK) {
             break;
         }
@@ -245,14 +389,27 @@ MemTxResult rp_memory_slave_dma_rw(RemotePort *rp, struct rp_peer_state *peer,
                               dev_name, pkt->hdr.len, len);
             }
             ret = MEMTX_ERROR;
-        } else if (width != 0) {
+        } else if (!rp_dma_width_valid(width, sw, len)) {
             qemu_log_mask(LOG_GUEST_ERROR,
-                          "%s: Unsupported non-zero busaccess width=%u\n",
-                          dev_name, width);
+                          "%s: Unsupported busaccess width=%u stream_width=%u len=%u\n",
+                          dev_name, width, sw, len);
             ret = MEMTX_ERROR;
+        } else if (rp_dma_addr_wraps(addr, sw, len)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: DMA write address wraparound addr=0x%" PRIx64
+                          " len=%u stream_width=%u\n",
+                          dev_name, (uint64_t)addr, len, sw);
+            ret = MEMTX_DECODE_ERROR;
         } else if (byte_en || sw < len) {
             ret = process_data_slow(as, pkt, dir, data, byte_en, attrs,
                                     dev_name);
+        } else if (width != 0) {
+            if (rp_dma_try_direct_ram_rw(as, addr, data, len, dir, attrs)) {
+                ret = MEMTX_OK;
+            } else {
+                ret = process_data_slow(as, pkt, dir, data, byte_en, attrs,
+                                        dev_name);
+            }
         } else {
             ret = dma_memory_rw(as, addr, data, len, dir, attrs);
         }
@@ -307,14 +464,27 @@ MemTxResult rp_memory_slave_dma_rw(RemotePort *rp, struct rp_peer_state *peer,
 
         if (force_decode_err) {
             ret = MEMTX_DECODE_ERROR;
-        } else if (width != 0) {
+        } else if (!rp_dma_width_valid(width, sw, len)) {
             qemu_log_mask(LOG_GUEST_ERROR,
-                          "%s: Unsupported non-zero busaccess width=%u\n",
-                          dev_name, width);
+                          "%s: Unsupported busaccess width=%u stream_width=%u len=%u\n",
+                          dev_name, width, sw, len);
             ret = MEMTX_ERROR;
+        } else if (rp_dma_addr_wraps(addr, sw, len)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: DMA read address wraparound addr=0x%" PRIx64
+                          " len=%u stream_width=%u\n",
+                          dev_name, (uint64_t)addr, len, sw);
+            ret = MEMTX_DECODE_ERROR;
         } else if (byte_en || sw < len) {
             ret = process_data_slow(as, pkt, dir, data, byte_en, attrs,
                                     dev_name);
+        } else if (width != 0) {
+            if (rp_dma_try_direct_ram_rw(as, addr, data, len, dir, attrs)) {
+                ret = MEMTX_OK;
+            } else {
+                ret = process_data_slow(as, pkt, dir, data, byte_en, attrs,
+                                        dev_name);
+            }
         } else {
             ret = dma_memory_rw(as, addr, data, len, dir, attrs);
         }
@@ -340,8 +510,10 @@ MemTxResult rp_memory_slave_dma_rw(RemotePort *rp, struct rp_peer_state *peer,
      * Single-pass zero-copy path for large direct-RAM reads via scatter-gather
      * writev (coalesces contiguous IOMMU pages and handles up to
      * RP_DMA_ZERO_COPY_MAX_SEGS scattered pages without duplicate translation).
+     * Legal non-zero AXI beat widths are side-effect-free on direct Guest RAM.
      */
-    if (!force_decode_err && width == 0 && !byte_en && sw >= len) {
+    if (!force_decode_err && rp_dma_width_valid(width, sw, len) &&
+        !rp_dma_addr_wraps(addr, sw, len) && !byte_en && sw >= len) {
         RPDmaReadMap map;
 
         if (rp_dma_map_direct_ram_read(as, addr, len, attrs, &map)) {
@@ -364,19 +536,54 @@ MemTxResult rp_memory_slave_dma_rw(RemotePort *rp, struct rp_peer_state *peer,
         }
     }
 
+    /*
+     * Reject invalid/unmapped large reads before allocating heap_data,
+     * streaming the zero-filled error payload via rp_write_hdr_and_zeros().
+     */
+    if (force_decode_err || !rp_dma_width_valid(width, sw, len) ||
+        rp_dma_addr_wraps(addr, sw, len)) {
+        size_t hdr_len;
+
+        if (force_decode_err) {
+            ret = MEMTX_DECODE_ERROR;
+        } else if (!rp_dma_width_valid(width, sw, len)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: Unsupported busaccess width=%u stream_width=%u len=%u\n",
+                          dev_name, width, sw, len);
+            ret = MEMTX_ERROR;
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: DMA read address wraparound addr=0x%" PRIx64
+                          " len=%u stream_width=%u\n",
+                          dev_name, (uint64_t)addr, len, sw);
+            ret = MEMTX_DECODE_ERROR;
+        }
+
+        rp_encode_busaccess_in_rsp_init(&in, pkt);
+        in.clk = pkt->busaccess.timestamp;
+        rp_dma_set_resp_attr(&in, ret);
+        memset(&stack_rsp.hdr, 0, sizeof(stack_rsp.hdr));
+        enclen = rp_encode_busaccess(peer, &stack_rsp.hdr, &in);
+        hdr_len = enclen - len;
+
+        trace_remote_port_memory_slave_tx_busaccess(rp_cmd_to_string(in.cmd),
+            in.id, in.flags, in.dev, in.addr, in.size, in.attr);
+
+        rp_write_hdr_and_zeros(rp, &stack_rsp.hdr, hdr_len, len);
+        return ret;
+    }
+
     /* Fallback path for large reads with byte-enables, streaming, or MMIO. */
     heap_data = byte_en ? g_malloc0(len) : g_malloc(len);
 
-    if (force_decode_err) {
-        ret = MEMTX_DECODE_ERROR;
-    } else if (width != 0) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s: Unsupported non-zero busaccess width=%u\n",
-                      dev_name, width);
-        ret = MEMTX_ERROR;
-    } else if (byte_en || sw < len) {
-        ret = process_data_slow(as, pkt, dir, heap_data, byte_en, attrs,
-                                dev_name);
+    if (byte_en || sw < len || width != 0) {
+        if (!byte_en && sw >= len &&
+            rp_dma_try_direct_ram_rw(as, addr, heap_data, len, dir, attrs)) {
+            ret = MEMTX_OK;
+        } else {
+            ret = process_data_slow(as, pkt, dir, heap_data, byte_en, attrs,
+                                    dev_name);
+        }
     } else {
         ret = dma_memory_rw(as, addr, heap_data, len, dir, attrs);
     }

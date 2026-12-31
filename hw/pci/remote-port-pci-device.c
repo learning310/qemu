@@ -65,6 +65,7 @@ static MemTxResult rp_pci_bar_write(void *opaque, hwaddr addr, uint64_t data,
                  s->nr_io_bars;
     RPMemoryTransaction tr = {
         .rw = true,
+        .posted = s->posted_writes && !is_io,
         .addr = addr,
         .size = size,
         .attr = attrs,
@@ -1033,6 +1034,8 @@ static const Property rp_pci_properties[] = {
     DEFINE_PROP_BOOL("remote-config", RemotePortPCIDevice, remote_config,
                      false),
     DEFINE_PROP_BOOL("snoop-config", RemotePortPCIDevice, snoop_config, false),
+    DEFINE_PROP_BOOL("posted-writes", RemotePortPCIDevice, posted_writes,
+                     false),
     DEFINE_PROP_BOOL("use-rp-requester-id", RemotePortPCIDevice,
                      use_rp_requester_id, false),
     DEFINE_PROP_UINT64("reset-hold-ns", RemotePortPCIDevice, reset_hold_ns, 100),

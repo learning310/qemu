@@ -42,6 +42,7 @@ struct RemotePortMemoryMaster {
     uint64_t map_size;
     uint32_t rp_dev;
     bool relative;
+    bool posted_writes;
     uint32_t max_access_size;
     struct RemotePort *rp;
     struct rp_peer_state *peer;
@@ -55,6 +56,7 @@ typedef struct RPMemoryTransaction {
         uint8_t  u8;
     } data;
     bool rw;
+    bool posted;
     hwaddr addr;
     unsigned int size;
     MemTxAttrs attr;

@@ -1184,6 +1184,7 @@ RemotePortRespSlot *rp_dev_alloc_slot(RemotePort *s, uint32_t dev, uint32_t id)
     /* Got a slot, fill it in.  */
     rp_dpkt_alloc(&ds->rsp_queue[i].rsp,
                   sizeof(ds->rsp_queue[i].rsp.pkt->busaccess) + 1024);
+    ds->rsp_queue[i].session_gen = s->rsp_session_gen;
     ds->rsp_queue[i].id = id;
     ds->rsp_queue[i].valid = false;
     ds->rsp_queue[i].used = true;
@@ -1194,13 +1195,15 @@ static void rp_flush_pending_peer_syncs_locked(RemotePort *s);
 
 RemotePortRespSlot *rp_dev_timed_wait_slot(RemotePort *s,
                                            RemotePortRespSlot *slot,
+                                           uint64_t session_gen,
                                            int timems)
 {
     int64_t deadline_us = 0;
     QemuCond *prev_rx_wait = NULL;
     bool in_bql = bql_locked();
 
-    if (!slot) {
+    if (!slot || s->rsp_session_gen != session_gen ||
+        slot->session_gen != session_gen) {
         return NULL;
     }
 
@@ -1217,7 +1220,9 @@ RemotePortRespSlot *rp_dev_timed_wait_slot(RemotePort *s,
         }
     }
     while (!slot->valid && !qatomic_read(&s->finalizing) &&
-           !qatomic_read(&s->peer_disconnected)) {
+           !qatomic_read(&s->peer_disconnected) &&
+           s->rsp_session_gen == session_gen &&
+           slot->session_gen == session_gen) {
         bool pending_tx_blocked = false;
 
         if (in_bql &&
@@ -1227,7 +1232,9 @@ RemotePortRespSlot *rp_dev_timed_wait_slot(RemotePort *s,
             rp_rsp_mutex_unlock(s);
             rp_event_read_and_process(s);
             rp_rsp_mutex_lock(s);
-            if (slot->valid || qatomic_read(&s->finalizing) ||
+            if (s->rsp_session_gen != session_gen ||
+                slot->session_gen != session_gen ||
+                slot->valid || qatomic_read(&s->finalizing) ||
                 qatomic_read(&s->peer_disconnected) ||
                 rp_has_work(s) ||
                 qatomic_load_acquire(&s->sync.async_done)) {
@@ -1266,12 +1273,17 @@ RemotePortRespSlot *rp_dev_timed_wait_slot(RemotePort *s,
         s->wait_depth--;
         qatomic_store_release(&s->rx_wait_cond, prev_rx_wait);
     }
+    if (s->rsp_session_gen != session_gen ||
+        slot->session_gen != session_gen) {
+        return NULL;
+    }
     return slot;
 }
 
-RemotePortRespSlot *rp_dev_wait_slot(RemotePort *s, RemotePortRespSlot *slot)
+RemotePortRespSlot *rp_dev_wait_slot(RemotePort *s, RemotePortRespSlot *slot,
+                                     uint64_t session_gen)
 {
-    return rp_dev_timed_wait_slot(s, slot, 0);
+    return rp_dev_timed_wait_slot(s, slot, session_gen, 0);
 }
 
 RemotePortDynPkt *rp_wait_resp(RemotePort *s)
@@ -1575,7 +1587,7 @@ static void rp_say_hello(RemotePort *s)
 
 static const uint8_t rp_zero_buf[64 * 1024];
 
-static void rp_write_hdr_and_zeros(RemotePort *s, const void *hdr,
+void rp_write_hdr_and_zeros(RemotePort *s, const void *hdr,
                                    size_t hdr_len, size_t zero_len)
 {
     struct iovec iov[16];
@@ -2569,6 +2581,7 @@ static void rp_reset_session_for_reconnect(RemotePort *s)
     qatomic_store_release(&s->rx_queue.wpos, 0);
     qatomic_store_release(&s->rx_queue.in_flight, 0);
     s->rx_queue.session_gen++;
+    s->rsp_session_gen++;
     memset(s->rx_queue.inuse, 0, sizeof(s->rx_queue.inuse));
     for (i = 0; i < ARRAY_SIZE(s->rx_queue.pkt); i++) {
         rp_dpkt_shrink(&s->rx_queue.pkt[i]);
@@ -2591,6 +2604,7 @@ static void rp_reset_session_for_reconnect(RemotePort *s)
             }
             ds->rsp_queue[t].used = false;
             ds->rsp_queue[t].valid = false;
+            qemu_cond_broadcast(&ds->rsp_queue[t].cond);
         }
     }
     qatomic_set(&s->peer_disconnected, false);

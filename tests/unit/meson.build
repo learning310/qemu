@@ -146,6 +146,10 @@ if have_system
       meson.project_source_root() / 'hw/core/remote-port-memory-master.c',
       meson.project_source_root() / 'hw/core/remote-port-gpio.c',
     ],
+    'test-remote-port-core': [
+      qom, hwcore, chardev, io,
+      meson.project_source_root() / 'hw/core/remote-port-proto.c',
+    ],
     'test-ram-discard-manager': [
       'test-ram-discard-manager.c',
       'test-ram-discard-manager-stubs.c',
