@@ -61,16 +61,26 @@ struct RemotePortPCIDevice {
     uint32_t nr_mm_bars;
     bool bar_64bit;
     uint64_t bar_size[RP_PCI_MAX_BARS];
-    bool use_rp_requester_id;
-    bool reset_asserted;
-    bool boot_reset_done;
-    uint64_t reset_hold_ns;
-    int64_t reset_assert_clk;
 
     uint32_t msi_vectors;
     uint32_t msix_vectors;
     int32_t msix_bar;
     DECLARE_BITMAP(irq_levels, RP_PCI_MAX_MSIX_VECTORS);
+
+    bool remote_config;
+    bool snoop_config;
+    bool use_rp_requester_id;
+    bool reset_asserted;
+    bool boot_reset_done;
+    uint64_t reset_hold_ns;
+    int64_t reset_assert_clk;
+    uint8_t *emulated_config_bits;
+    uint8_t local_cap_tail;
+    DECLARE_BITMAP(local_cap_ids, 256);
+    bool remote_cap_cached;
+    uint8_t remote_cap_head;
+    uint8_t remote_cap_next[PCI_CONFIG_SPACE_SIZE];
+    DECLARE_BITMAP(remote_cap_present, PCI_CONFIG_SPACE_SIZE);
 
     RemotePortMap bars[RP_PCI_MAX_BARS];
 };

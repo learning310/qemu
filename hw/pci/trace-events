@@ -36,4 +36,6 @@ rp_pci_interrupt(uint32_t dev, uint32_t line, uint8_t val) "dev=%"PRIu32" line=%
 rp_pci_msix_notify(uint32_t dev, uint32_t vector) "dev=%"PRIu32" vector=%"PRIu32
 rp_pci_msi_notify(uint32_t dev, uint32_t vector) "dev=%"PRIu32" vector=%"PRIu32
 rp_pci_dma_rw(uint32_t dev, int dir, uint64_t addr, uint32_t len, int ret) "dev=%"PRIu32" dir=%d addr=0x%"PRIx64" len=%"PRIu32" ret=%d"
+rp_pci_config_read(uint32_t dev, uint32_t addr, int len, uint32_t val, int ret) "dev=%"PRIu32" addr=0x%"PRIx32" len=%d val=0x%"PRIx32" ret=%d"
+rp_pci_config_write(uint32_t dev, uint32_t addr, int len, uint32_t val) "dev=%"PRIu32" addr=0x%"PRIx32" len=%d val=0x%"PRIx32
 rp_pci_reset_wire(uint32_t dev, uint8_t val) "dev=%"PRIu32" val=%u"

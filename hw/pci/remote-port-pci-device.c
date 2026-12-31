@@ -26,7 +26,8 @@
 #include "hw/core/remote-port-memory-slave.h"
 #include "trace.h"
 
-#define RP_PCI_MAX_ACCESS_SIZE 8
+#define RP_PCI_MAX_ACCESS_SIZE  8
+#define RP_PCI_MSI_64M_CAP_SIZE 0x18
 
 static MemTxResult rp_pci_bar_read(void *opaque, hwaddr addr, uint64_t *data,
                                    unsigned size, MemTxAttrs attrs)
@@ -201,11 +202,414 @@ static void rp_pci_dma_write(RemotePortDevice *rpdev, struct rp_pkt *pkt)
                   DMA_DIRECTION_FROM_DEVICE);
 }
 
+static uint32_t rp_pci_get_emu_bits(const RemotePortPCIDevice *s,
+                                    uint32_t addr, int len)
+{
+    uint32_t emu_bits = 0;
+    int i;
+
+    for (i = 0; i < len; i++) {
+        emu_bits |= (uint32_t)s->emulated_config_bits[addr + i] << (i * 8);
+    }
+    return emu_bits;
+}
+
+static bool rp_pci_remote_cfg_read(RemotePortPCIDevice *s, uint32_t addr,
+                                   int len, uint32_t *val)
+{
+    RPMemoryTransaction tr = {
+        .rw = false,
+        .addr = addr,
+        .size = len,
+        .attr = MEMTXATTRS_UNSPECIFIED,
+    };
+    MemTxResult ret;
+
+    ret = rp_mm_access(s->rp, s->rp_dev + RP_PCI_DEV_CONFIG, s->peer,
+                       &tr, true, 0);
+    trace_rp_pci_config_read(s->rp_dev + RP_PCI_DEV_CONFIG, addr, len,
+                             (uint32_t)tr.data.u64, ret);
+    if (ret != MEMTX_OK) {
+        return false;
+    }
+    *val = (uint32_t)tr.data.u64;
+    return true;
+}
+
+static void rp_pci_invalidate_remote_cap_cache(RemotePortPCIDevice *s)
+{
+    s->remote_cap_cached = false;
+    s->remote_cap_head = 0;
+    memset(s->remote_cap_next, 0, sizeof(s->remote_cap_next));
+    bitmap_zero(s->remote_cap_present, PCI_CONFIG_SPACE_SIZE);
+}
+
+static uint32_t rp_pci_cap_size(uint8_t cap_id, uint32_t cap_hdr)
+{
+    uint16_t flags = (uint16_t)(cap_hdr >> 16);
+
+    switch (cap_id) {
+    case PCI_CAP_ID_PM:
+        return PCI_PM_SIZEOF;
+    case PCI_CAP_ID_AGP:
+    case PCI_CAP_ID_AGP3:
+        return PCI_AGP_SIZEOF;
+    case PCI_CAP_ID_VPD:
+        return PCI_CAP_VPD_SIZEOF;
+    case PCI_CAP_ID_SLOTID:
+    case PCI_CAP_ID_CHSWP:
+    case PCI_CAP_ID_DBG:
+    case PCI_CAP_ID_CCRC:
+        return PCI_CAP_SIZEOF;
+    case PCI_CAP_ID_MSI:
+        return 10 + ((flags & PCI_MSI_FLAGS_64BIT) ? 4 : 0) +
+               ((flags & PCI_MSI_FLAGS_MASKBIT) ? 10 : 0);
+    case PCI_CAP_ID_PCIX:
+        return PCI_CAP_PCIX_SIZEOF_V0;
+    case PCI_CAP_ID_VNDR: {
+        uint8_t vlen = (uint8_t)(flags & 0xff);
+        return vlen >= 4 ? vlen : 4;
+    }
+    case PCI_CAP_ID_SHPC:
+    case PCI_CAP_ID_SSVID:
+        return 8;
+    case PCI_CAP_ID_EXP:
+        return (flags & PCI_EXP_FLAGS_VERS) >= 2 ?
+               PCI_EXP_VER2_SIZEOF : PCI_EXP_VER1_SIZEOF;
+    case PCI_CAP_ID_MSIX:
+        return MSIX_CAP_LENGTH;
+    case PCI_CAP_ID_SATA:
+        return PCI_SATA_SIZEOF_SHORT;
+    case PCI_CAP_ID_AF:
+        return PCI_CAP_AF_SIZEOF;
+    default:
+        return PCI_CAP_SIZEOF;
+    }
+}
+
+static bool rp_pci_cap_collides(RemotePortPCIDevice *s, uint32_t ptr,
+                                uint32_t len)
+{
+    uint32_t i;
+
+    if (len < 4 || ptr < PCI_CONFIG_HEADER_SIZE ||
+        ptr + len > PCI_CONFIG_SPACE_SIZE) {
+        return true;
+    }
+    for (i = 0; i < len; i++) {
+        if (s->emulated_config_bits[ptr + i] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void rp_pci_load_remote_cap_chain(RemotePortPCIDevice *s)
+{
+    bool visited[PCI_CONFIG_SPACE_SIZE] = {0};
+    uint8_t order[PCI_CONFIG_SPACE_SIZE];
+    uint8_t cap_ids[PCI_CONFIG_SPACE_SIZE];
+    uint32_t cap_lens[PCI_CONFIG_SPACE_SIZE];
+    int count = 0;
+    uint32_t status = 0;
+    uint32_t ptr = 0;
+    uint8_t next_non_colliding = 0;
+
+    if (s->remote_cap_cached) {
+        return;
+    }
+
+    rp_pci_invalidate_remote_cap_cache(s);
+
+    if (!rp_pci_remote_cfg_read(s, PCI_STATUS, 2, &status)) {
+        return;
+    }
+    if (status == 0xffff || !(status & PCI_STATUS_CAP_LIST)) {
+        s->remote_cap_cached = true;
+        return;
+    }
+    if (!rp_pci_remote_cfg_read(s, PCI_CAPABILITY_LIST, 1, &ptr)) {
+        return;
+    }
+    if (ptr == 0xff) {
+        s->remote_cap_cached = true;
+        return;
+    }
+
+    ptr &= 0xfc;
+    while (ptr >= PCI_CONFIG_HEADER_SIZE &&
+           ptr + 4 <= PCI_CONFIG_SPACE_SIZE && !visited[ptr]) {
+        uint32_t cap_hdr = 0;
+        uint8_t cap_id;
+
+        visited[ptr] = true;
+        if (!rp_pci_remote_cfg_read(s, ptr, 4, &cap_hdr)) {
+            return;
+        }
+        cap_id = (uint8_t)(cap_hdr & 0xff);
+        if (cap_id == 0xff) {
+            break;
+        }
+        order[count] = (uint8_t)ptr;
+        cap_ids[count] = cap_id;
+        cap_lens[count] = rp_pci_cap_size(cap_id, cap_hdr);
+        count++;
+        ptr = (cap_hdr >> 8) & 0xfc;
+    }
+
+    bool remote_used[PCI_CONFIG_SPACE_SIZE] = {0};
+    uint8_t accepted[PCI_CONFIG_SPACE_SIZE];
+    int accepted_count = 0;
+
+    for (int i = 0; i < count; i++) {
+        uint8_t cap = order[i];
+        uint32_t cap_len = cap_lens[i];
+        bool collides = rp_pci_cap_collides(s, cap, cap_len);
+        bool overlaps_remote = false;
+        bool duplicate = test_bit(cap_ids[i], s->local_cap_ids);
+
+        if (!collides) {
+            for (uint32_t j = 0; j < cap_len; j++) {
+                if (remote_used[cap + j]) {
+                    overlaps_remote = true;
+                    break;
+                }
+            }
+        }
+
+        if (!collides && !overlaps_remote && !duplicate) {
+            for (uint32_t j = 0; j < cap_len; j++) {
+                remote_used[cap + j] = true;
+            }
+            accepted[accepted_count++] = cap;
+        } else {
+            qemu_log_mask(LOG_UNIMP,
+                          "%s: Dropping remote PCI capability 0x%02x at "
+                          "0x%02x (%s)\n",
+                          TYPE_REMOTE_PORT_PCI_DEVICE, cap_ids[i], cap,
+                          collides ? "offset collision with local capability" :
+                          overlaps_remote ? "offset collision with remote capability" :
+                                            "duplicate of local capability");
+        }
+    }
+
+    for (int i = accepted_count - 1; i >= 0; i--) {
+        uint8_t cap = accepted[i];
+
+        set_bit(cap, s->remote_cap_present);
+        s->remote_cap_next[cap] = next_non_colliding;
+        next_non_colliding = cap;
+    }
+
+    s->remote_cap_head = next_non_colliding;
+    s->remote_cap_cached = true;
+}
+
+static uint8_t rp_pci_remote_cap_head(RemotePortPCIDevice *s)
+{
+    rp_pci_load_remote_cap_chain(s);
+    return s->remote_cap_cached ? s->remote_cap_head : 0;
+}
+
+static bool rp_pci_remote_cap_filtered_next(RemotePortPCIDevice *s,
+                                            uint32_t cap_off,
+                                            uint8_t *next_out)
+{
+    rp_pci_load_remote_cap_chain(s);
+    if (!s->remote_cap_cached || cap_off >= PCI_CONFIG_SPACE_SIZE ||
+        !test_bit(cap_off, s->remote_cap_present)) {
+        return false;
+    }
+    *next_out = s->remote_cap_next[cap_off];
+    return true;
+}
+
+static void rp_pci_setup_emulated_config_bits(RemotePortPCIDevice *s)
+{
+    PCIDevice *pci_dev = PCI_DEVICE(s);
+    uint32_t config_size = pci_config_size(pci_dev);
+    uint16_t cmd_mask = PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                        PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE;
+    uint16_t status_mask = PCI_STATUS_INTERRUPT;
+    uint8_t ptr;
+    bool visited[PCI_CONFIG_SPACE_SIZE] = {0};
+
+    s->emulated_config_bits = g_malloc0(config_size);
+
+    /* QEMU authoritatively owns topology and resource decode registers. */
+    pci_set_word(s->emulated_config_bits + PCI_COMMAND, cmd_mask);
+    if (pci_dev->config[PCI_STATUS] & PCI_STATUS_CAP_LIST) {
+        status_mask |= PCI_STATUS_CAP_LIST;
+    }
+    pci_set_word(s->emulated_config_bits + PCI_STATUS, status_mask);
+    s->emulated_config_bits[PCI_HEADER_TYPE] = PCI_HEADER_TYPE_MULTI_FUNCTION;
+    memset(s->emulated_config_bits + PCI_BASE_ADDRESS_0, 0xff,
+           RP_PCI_MAX_BARS * 4);
+    memset(s->emulated_config_bits + PCI_ROM_ADDRESS, 0xff, 4);
+    s->emulated_config_bits[PCI_INTERRUPT_LINE] = 0xff;
+    s->emulated_config_bits[PCI_INTERRUPT_PIN] = 0xff;
+
+    /* Find the tail of QEMU's local capability list so remote caps chain in. */
+    s->local_cap_tail = 0;
+    bitmap_zero(s->local_cap_ids, 256);
+    ptr = pci_dev->config[PCI_CAPABILITY_LIST] & 0xfc;
+    while (ptr >= PCI_CONFIG_HEADER_SIZE &&
+           ptr + PCI_CAP_LIST_NEXT < PCI_CONFIG_SPACE_SIZE && !visited[ptr]) {
+        uint8_t next = pci_dev->config[ptr + PCI_CAP_LIST_NEXT] & 0xfc;
+
+        visited[ptr] = true;
+        set_bit(pci_dev->config[ptr + PCI_CAP_LIST_ID], s->local_cap_ids);
+        s->local_cap_tail = ptr;
+        ptr = next;
+    }
+    if (s->local_cap_tail) {
+        s->emulated_config_bits[PCI_CAPABILITY_LIST] = 0xff;
+    }
+
+    if (pci_is_express(pci_dev) && pci_dev->exp.exp_cap) {
+        memset(s->emulated_config_bits + pci_dev->exp.exp_cap, 0xff,
+               PCI_EXP_VER2_SIZEOF);
+    }
+    if (s->msi_vectors > 0) {
+        memset(s->emulated_config_bits + pci_dev->msi_cap, 0xff,
+               RP_PCI_MSI_64M_CAP_SIZE);
+    }
+    if (s->msix_vectors > 0) {
+        memset(s->emulated_config_bits + pci_dev->msix_cap, 0xff,
+               MSIX_CAP_LENGTH);
+    }
+}
+
+static uint32_t rp_pci_read_config(PCIDevice *pci_dev, uint32_t addr, int len)
+{
+    RemotePortPCIDevice *s = REMOTE_PORT_PCI_DEVICE(pci_dev);
+
+    if (s->remote_config && s->emulated_config_bits) {
+        uint32_t config_size = pci_config_size(pci_dev);
+        uint32_t len_mask;
+        uint32_t emu_bits;
+        uint32_t emu_val = 0;
+        uint32_t remote_val = 0;
+        uint32_t val;
+        bool remote_ok = true;
+
+        if (len <= 0 || len > 4 || addr >= config_size ||
+            (uint32_t)len > config_size - addr) {
+            return (uint32_t)MAKE_64BIT_MASK(0, MIN(MAX(len, 0), 4) * 8);
+        }
+
+        len_mask = (uint32_t)MAKE_64BIT_MASK(0, len * 8);
+        emu_bits = rp_pci_get_emu_bits(s, addr, len);
+
+        if (emu_bits) {
+            emu_val = pci_default_read_config(pci_dev, addr, len);
+        }
+        if (~emu_bits & len_mask) {
+            remote_ok = rp_pci_remote_cfg_read(s, addr, len, &remote_val);
+            if (!remote_ok) {
+                remote_val = len_mask;
+            }
+        }
+
+        val = (emu_val & emu_bits) | (remote_val & ~emu_bits);
+
+        if (s->local_cap_tail) {
+            if (ranges_overlap(addr, len,
+                               s->local_cap_tail + PCI_CAP_LIST_NEXT, 1)) {
+                uint8_t next_cap = rp_pci_remote_cap_head(s);
+                uint32_t shift =
+                    (s->local_cap_tail + PCI_CAP_LIST_NEXT - addr) * 8;
+
+                val = (val & ~(0xffU << shift)) | ((uint32_t)next_cap << shift);
+            }
+        } else if (remote_ok) {
+            if (ranges_overlap(addr, len, PCI_CAPABILITY_LIST, 1)) {
+                uint8_t next_cap = rp_pci_remote_cap_head(s);
+                uint32_t shift = (PCI_CAPABILITY_LIST - addr) * 8;
+
+                val = (val & ~(0xffU << shift)) | ((uint32_t)next_cap << shift);
+            }
+            if (ranges_overlap(addr, len, PCI_STATUS, 1)) {
+                uint32_t shift = (PCI_STATUS - addr) * 8;
+                uint32_t cap_bit = (uint32_t)PCI_STATUS_CAP_LIST << shift;
+
+                if ((val & cap_bit) && rp_pci_remote_cap_head(s) == 0) {
+                    val &= ~cap_bit;
+                }
+            }
+        }
+
+        if (remote_ok && (~emu_bits & len_mask) &&
+            ranges_overlap(addr, len, PCI_CONFIG_HEADER_SIZE,
+                           PCI_CONFIG_SPACE_SIZE - PCI_CONFIG_HEADER_SIZE)) {
+            for (int i = 0; i < len; i++) {
+                uint32_t off = addr + i;
+
+                if (off >= PCI_CONFIG_HEADER_SIZE + PCI_CAP_LIST_NEXT &&
+                    off < PCI_CONFIG_SPACE_SIZE &&
+                    (off & 3) == PCI_CAP_LIST_NEXT &&
+                    !rp_pci_cap_collides(s, off - PCI_CAP_LIST_NEXT, 4)) {
+                    uint32_t shift = i * 8;
+                    uint8_t raw_byte = (val >> shift) & 0xff;
+                    uint8_t filtered_next = 0;
+
+                    if ((s->remote_cap_cached || raw_byte != 0) &&
+                        rp_pci_remote_cap_filtered_next(
+                            s, off - PCI_CAP_LIST_NEXT, &filtered_next) &&
+                        filtered_next != raw_byte) {
+                        val = (val & ~(0xffU << shift)) |
+                              ((uint32_t)filtered_next << shift);
+                    }
+                }
+            }
+        }
+        return val;
+    }
+
+    return pci_default_read_config(pci_dev, addr, len);
+}
+
+static void rp_pci_forward_config_write(RemotePortPCIDevice *s, uint32_t addr,
+                                        uint32_t val, int len)
+{
+    RPMemoryTransaction tr = {
+        .rw = true,
+        .addr = addr,
+        .size = len,
+        .attr = MEMTXATTRS_UNSPECIFIED,
+    };
+
+    tr.data.u64 = val;
+    rp_mm_access(s->rp, s->rp_dev + RP_PCI_DEV_CONFIG, s->peer, &tr, true, 0);
+    trace_rp_pci_config_write(s->rp_dev + RP_PCI_DEV_CONFIG, addr, len, val);
+}
+
 static void rp_pci_write_config(PCIDevice *pci_dev, uint32_t addr,
                                 uint32_t val, int len)
 {
     RemotePortPCIDevice *s = REMOTE_PORT_PCI_DEVICE(pci_dev);
     bool was_msi_or_msix = msix_enabled(pci_dev) || msi_enabled(pci_dev);
+    bool forward = false;
+
+    {
+        uint32_t config_size = pci_config_size(pci_dev);
+        bool in_bounds = len > 0 && len <= 4 && addr < config_size &&
+                         (uint32_t)len <= config_size - addr;
+
+        if (in_bounds) {
+            if (s->remote_config && s->emulated_config_bits) {
+                uint32_t len_mask = (uint32_t)MAKE_64BIT_MASK(0, len * 8);
+                uint32_t emu_bits = rp_pci_get_emu_bits(s, addr, len);
+
+                if ((~emu_bits & len_mask) ||
+                    ranges_overlap(addr, len, PCI_COMMAND, 2)) {
+                    forward = true;
+                }
+            } else if (s->snoop_config) {
+                forward = true;
+            }
+        }
+    }
 
     pci_default_write_config(pci_dev, addr, val, len);
 
@@ -213,6 +617,58 @@ static void rp_pci_write_config(PCIDevice *pci_dev, uint32_t addr,
         !msi_enabled(pci_dev) && pci_intx(pci_dev) >= 0) {
         pci_set_irq(pci_dev,
                     !bitmap_empty(s->irq_levels, RP_PCI_MAX_MSIX_VECTORS));
+    }
+
+    if (forward) {
+        if (s->remote_config && s->emulated_config_bits) {
+            int i = 0;
+
+            while (i < len) {
+                int start;
+                int run_len;
+                uint32_t run_mask;
+
+                while (i < len &&
+                       s->emulated_config_bits[addr + i] == 0xff &&
+                       !ranges_overlap(addr + i, 1, PCI_COMMAND, 2)) {
+                    i++;
+                }
+                if (i >= len) {
+                    break;
+                }
+                start = i;
+                while (i < len &&
+                       (s->emulated_config_bits[addr + i] != 0xff ||
+                        ranges_overlap(addr + i, 1, PCI_COMMAND, 2))) {
+                    i++;
+                }
+                run_len = i - start;
+                uint32_t run_addr = addr + start;
+                uint32_t run_val = val >> (start * 8);
+
+                while (run_len > 0) {
+                    int chunk_len;
+
+                    if (run_len == 4 && (run_addr & 3) == 0) {
+                        chunk_len = 4;
+                    } else if (run_len >= 2 && (run_addr & 1) == 0) {
+                        chunk_len = 2;
+                    } else {
+                        chunk_len = 1;
+                    }
+                    run_mask = (uint32_t)MAKE_64BIT_MASK(0, chunk_len * 8);
+                    rp_pci_forward_config_write(s, run_addr,
+                                                run_val & run_mask, chunk_len);
+                    run_addr += chunk_len;
+                    run_len -= chunk_len;
+                    if (run_len > 0) {
+                        run_val >>= chunk_len * 8;
+                    }
+                }
+            }
+        } else {
+            rp_pci_forward_config_write(s, addr, val, len);
+        }
     }
 }
 
@@ -247,6 +703,7 @@ static void rp_pci_reset_hold(Object *obj, ResetType type)
     }
     msi_reset(PCI_DEVICE(s));
     msix_reset(PCI_DEVICE(s));
+    rp_pci_invalidate_remote_cap_cache(s);
 
     if (s->boot_reset_done && s->rp && RP_PCI_DEV_MSG < s->nr_devs &&
         qatomic_load_acquire(&s->rp->hello_received) &&
@@ -497,6 +954,10 @@ static void rp_pci_realize(PCIDevice *pci_dev, Error **errp)
             msix_vector_use(pci_dev, i);
         }
     }
+
+    if (s->remote_config) {
+        rp_pci_setup_emulated_config_bits(s);
+    }
     return;
 
 err_msi:
@@ -522,6 +983,10 @@ static void rp_pci_exit(PCIDevice *pci_dev)
     if (pci_is_express(pci_dev) && pci_dev->exp.exp_cap) {
         pcie_cap_exit(pci_dev);
     }
+    g_clear_pointer(&s->emulated_config_bits, g_free);
+    s->local_cap_tail = 0;
+    bitmap_zero(s->local_cap_ids, 256);
+    rp_pci_invalidate_remote_cap_cache(s);
     for (i = 0; i < s->nr_devs; i++) {
         rp_unregister_dev(s->rp, rpd, s->rp_dev + i);
     }
@@ -565,6 +1030,9 @@ static const Property rp_pci_properties[] = {
     DEFINE_PROP_UINT32("msi-vectors", RemotePortPCIDevice, msi_vectors, 0),
     DEFINE_PROP_UINT32("msix-vectors", RemotePortPCIDevice, msix_vectors, 0),
     DEFINE_PROP_INT32("msix-bar", RemotePortPCIDevice, msix_bar, -1),
+    DEFINE_PROP_BOOL("remote-config", RemotePortPCIDevice, remote_config,
+                     false),
+    DEFINE_PROP_BOOL("snoop-config", RemotePortPCIDevice, snoop_config, false),
     DEFINE_PROP_BOOL("use-rp-requester-id", RemotePortPCIDevice,
                      use_rp_requester_id, false),
     DEFINE_PROP_UINT64("reset-hold-ns", RemotePortPCIDevice, reset_hold_ns, 100),
@@ -575,6 +1043,20 @@ static const VMStateDescription vmstate_rp_pci = {
     .unmigratable = 1,
 };
 
+static void rp_pci_session_reset(RemotePortDevice *rpdev)
+{
+    RemotePortPCIDevice *s = REMOTE_PORT_PCI_DEVICE(rpdev);
+    PCIDevice *pci_dev = PCI_DEVICE(s);
+
+    bitmap_zero(s->irq_levels, RP_PCI_MAX_MSIX_VECTORS);
+    if (pci_intx(pci_dev) >= 0) {
+        pci_set_irq(pci_dev, 0);
+    }
+    rp_pci_invalidate_remote_cap_cache(s);
+    s->reset_asserted = false;
+    s->reset_assert_clk = 0;
+}
+
 static void rp_pci_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -584,6 +1066,7 @@ static void rp_pci_class_init(ObjectClass *klass, const void *data)
 
     pc->realize = rp_pci_realize;
     pc->exit = rp_pci_exit;
+    pc->config_read = rp_pci_read_config;
     pc->config_write = rp_pci_write_config;
 
     rc->phases.hold = rp_pci_reset_hold;
@@ -595,6 +1078,7 @@ static void rp_pci_class_init(ObjectClass *klass, const void *data)
     rpdc->ops[RP_CMD_interrupt] = rp_pci_interrupt;
     rpdc->ops[RP_CMD_read] = rp_pci_dma_read;
     rpdc->ops[RP_CMD_write] = rp_pci_dma_write;
+    rpdc->session_reset = rp_pci_session_reset;
 }
 
 static const TypeInfo rp_pci_info = {
