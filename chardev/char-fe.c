@@ -52,6 +52,60 @@ int qemu_chr_fe_write_all(CharFrontend *c, const uint8_t *buf, int len)
     return qemu_chr_write(s, buf, len, true);
 }
 
+ssize_t qemu_chr_fe_writev(CharFrontend *c, const struct iovec *iov,
+                           size_t niov)
+{
+    Chardev *s = c->chr;
+
+    if (!s) {
+        return 0;
+    }
+
+    return qemu_chr_writev(s, iov, niov, false);
+}
+
+ssize_t qemu_chr_fe_writev_all(CharFrontend *c, const struct iovec *iov,
+                               size_t niov)
+{
+    Chardev *s = c->chr;
+
+    if (!s) {
+        return 0;
+    }
+
+    return qemu_chr_writev(s, iov, niov, true);
+}
+
+int qemu_chr_fe_read_some(CharFrontend *c, uint8_t *buf, int len)
+{
+    Chardev *s = c->chr;
+    int res;
+
+    if (!s || !CHARDEV_GET_CLASS(s)->chr_sync_read || len <= 0) {
+        return 0;
+    }
+
+    if (qemu_chr_replay(s) && replay_mode == REPLAY_MODE_PLAY) {
+        return replay_char_read_all_load(buf);
+    }
+
+retry:
+    res = CHARDEV_GET_CLASS(s)->chr_sync_read(s, buf, len);
+    if (res == -1 && errno == EAGAIN) {
+        g_usleep(100);
+        goto retry;
+    }
+
+    if (qemu_chr_replay(s) && replay_mode == REPLAY_MODE_RECORD) {
+        if (res < 0) {
+            replay_char_read_all_save_error(res);
+        } else {
+            replay_char_read_all_save_buf(buf, res);
+        }
+    }
+    return res;
+}
+
 int qemu_chr_fe_read_all(CharFrontend *c, uint8_t *buf, int len)
 {
     Chardev *s = c->chr;

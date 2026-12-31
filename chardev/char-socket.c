@@ -23,6 +23,9 @@
  */
 
 #include "qemu/osdep.h"
+#ifndef _WIN32
+#include <poll.h>
+#endif
 #include "chardev/char.h"
 #include "io/channel-socket.h"
 #include "io/channel-websock.h"
@@ -43,7 +46,7 @@ static gboolean socket_reconnect_timeout(gpointer opaque);
 static void tcp_chr_telnet_init(Chardev *chr);
 static char *qemu_chr_compute_filename(SocketChardev *s);
 
-static void tcp_chr_change_state(SocketChardev *s, TCPChardevState state)
+static void tcp_chr_change_state_locked(SocketChardev *s, TCPChardevState state)
 {
     switch (state) {
     case TCP_CHARDEV_STATE_DISCONNECTED:
@@ -55,7 +58,14 @@ static void tcp_chr_change_state(SocketChardev *s, TCPChardevState state)
         assert(s->state == TCP_CHARDEV_STATE_CONNECTING);
         break;
     }
-    s->state = state;
+    qatomic_set(&s->state, state);
+}
+
+static void tcp_chr_change_state(SocketChardev *s, TCPChardevState state)
+{
+    qemu_mutex_lock(&s->ioc_lock);
+    tcp_chr_change_state_locked(s, state);
+    qemu_mutex_unlock(&s->ioc_lock);
 }
 
 static void tcp_chr_reconn_timer_cancel(SocketChardev *s)
@@ -106,39 +116,105 @@ static void tcp_chr_accept(QIONetListener *listener,
 static int tcp_chr_read_poll(void *opaque);
 static void tcp_chr_disconnect_locked(Chardev *chr);
 
+/*
+ * Acquire a temporary reference to the connected QIOChannel under ioc_lock so
+ * concurrent state/channel updates in tcp_chr_connect(), tcp_chr_new_client(),
+ * tcp_chr_tls_init(), or tcp_chr_websock_init() cannot race with or unref
+ * s->ioc underneath tcp_chr_write() / tcp_chr_writev().
+ * Lock order: chr->chr_write_lock -> s->ioc_lock.
+ */
+static QIOChannel *tcp_chr_get_connected_ioc(SocketChardev *s)
+{
+    QIOChannel *ioc = NULL;
+
+    qemu_mutex_lock(&s->ioc_lock);
+    if (s->state == TCP_CHARDEV_STATE_CONNECTED && s->ioc) {
+        ioc = s->ioc;
+        object_ref(OBJECT(ioc));
+    }
+    qemu_mutex_unlock(&s->ioc_lock);
+
+    return ioc;
+}
+
 /* Called with chr_write_lock held.  */
 static int tcp_chr_write(Chardev *chr, const uint8_t *buf, int len)
 {
     SocketChardev *s = SOCKET_CHARDEV(chr);
+    QIOChannel *ioc = tcp_chr_get_connected_ioc(s);
 
-    if (s->state == TCP_CHARDEV_STATE_CONNECTED) {
-        int ret =  io_channel_send_full(s->ioc, buf, len,
-                                        s->write_msgfds,
-                                        s->write_msgfds_num);
+    if (ioc) {
+        int ret = io_channel_send_full(ioc, buf, len,
+                                       s->write_msgfds,
+                                       s->write_msgfds_num);
+        int saved_errno = ret < 0 ? errno : 0;
 
         /* free the written msgfds in any cases
          * other than ret < 0 && errno == EAGAIN
          */
-        if (!(ret < 0 && EAGAIN == errno)
+        if (!(ret < 0 && EAGAIN == saved_errno)
             && s->write_msgfds_num) {
             g_free(s->write_msgfds);
             s->write_msgfds = 0;
             s->write_msgfds_num = 0;
         }
 
-        if (ret < 0 && errno != EAGAIN) {
-            if (tcp_chr_read_poll(chr) <= 0 &&
-                !qatomic_read(&s->shutting_down) &&
-                qemu_in_main_thread()) {
+        if (ret < 0 && saved_errno != EAGAIN) {
+            if (qemu_in_main_thread() &&
+                tcp_chr_read_poll(chr) <= 0 &&
+                !qatomic_read(&s->shutting_down)) {
                 /* Perform disconnect and return error. */
                 trace_chr_socket_poll_err(chr, chr->label);
                 tcp_chr_disconnect_locked(chr);
             } /* else let the read handler finish it properly */
         }
 
+        object_unref(OBJECT(ioc));
+        if (ret < 0) {
+            errno = saved_errno;
+        }
         return ret;
     } else {
         /* Indicate an error. */
+        errno = EIO;
+        return -1;
+    }
+}
+
+/* Called with chr_write_lock held.  */
+static ssize_t tcp_chr_writev(Chardev *chr, const struct iovec *iov,
+                              size_t niov)
+{
+    SocketChardev *s = SOCKET_CHARDEV(chr);
+    QIOChannel *ioc = tcp_chr_get_connected_ioc(s);
+
+    if (ioc) {
+        ssize_t ret = io_channel_sendv_full(ioc, iov, niov,
+                                            s->write_msgfds,
+                                            s->write_msgfds_num);
+        int saved_errno = ret < 0 ? errno : 0;
+
+        if (!(ret < 0 && saved_errno == EAGAIN) && s->write_msgfds_num) {
+            g_free(s->write_msgfds);
+            s->write_msgfds = 0;
+            s->write_msgfds_num = 0;
+        }
+
+        if (ret < 0 && saved_errno != EAGAIN) {
+            if (qemu_in_main_thread() &&
+                tcp_chr_read_poll(chr) <= 0 &&
+                !qatomic_read(&s->shutting_down)) {
+                trace_chr_socket_poll_err(chr, chr->label);
+                tcp_chr_disconnect_locked(chr);
+            }
+        }
+
+        object_unref(OBJECT(ioc));
+        if (ret < 0) {
+            errno = saved_errno;
+        }
+        return ret;
+    } else {
         errno = EIO;
         return -1;
     }
@@ -233,7 +309,7 @@ static int tcp_chr_get_msgfds(Chardev *chr, int *fds, int num)
 
     assert(num <= TCP_MAX_FDS);
 
-    qemu_mutex_lock(&chr->chr_write_lock);
+    qemu_mutex_lock(&s->ioc_lock);
     to_copy = (s->read_msgfds_num < num) ? s->read_msgfds_num : num;
     if (to_copy) {
         int i;
@@ -249,7 +325,7 @@ static int tcp_chr_get_msgfds(Chardev *chr, int *fds, int num)
         s->read_msgfds = 0;
         s->read_msgfds_num = 0;
     }
-    qemu_mutex_unlock(&chr->chr_write_lock);
+    qemu_mutex_unlock(&s->ioc_lock);
 
     return to_copy;
 }
@@ -304,11 +380,12 @@ static ssize_t tcp_chr_recv_ioc(Chardev *chr, QIOChannel *ioc,
         /*
          * Close and clean previous read_msgfds, they are obsolete at
          * this point, regardless result of new call to
-         * qio_channel_readv_full(). Synchronize with chr_write_lock so
+         * qio_channel_readv_full(). Synchronize with s->ioc_lock so
          * tcp_chr_sync_read() on a worker thread cannot race with
-         * tcp_chr_free_connection() or tcp_chr_get_msgfds().
+         * tcp_chr_free_connection() or tcp_chr_get_msgfds(), and cannot
+         * be starved by a concurrent writer holding chr_write_lock.
          */
-        qemu_mutex_lock(&chr->chr_write_lock);
+        qemu_mutex_lock(&s->ioc_lock);
         if (s->ioc == ioc && !qatomic_read(&s->shutting_down)) {
             for (i = 0; i < s->read_msgfds_num; i++) {
                 close(s->read_msgfds[i]);
@@ -326,7 +403,7 @@ static ssize_t tcp_chr_recv_ioc(Chardev *chr, QIOChannel *ioc,
             }
             g_free(msgfds);
         }
-        qemu_mutex_unlock(&chr->chr_write_lock);
+        qemu_mutex_unlock(&s->ioc_lock);
     }
 
     if (ret == QIO_CHANNEL_ERR_BLOCK) {
@@ -378,16 +455,10 @@ static void char_socket_yank_iochannel(void *opaque)
 static void tcp_chr_free_connection(Chardev *chr)
 {
     SocketChardev *s = SOCKET_CHARDEV(chr);
+    QIOChannel *ioc;
+    QIOChannelSocket *sioc;
+    bool close_ioc;
     int i;
-
-    if (s->read_msgfds_num) {
-        for (i = 0; i < s->read_msgfds_num; i++) {
-            close(s->read_msgfds[i]);
-        }
-        g_free(s->read_msgfds);
-        s->read_msgfds = NULL;
-        s->read_msgfds_num = 0;
-    }
 
     remove_hup_source(s);
 
@@ -402,17 +473,31 @@ static void tcp_chr_free_connection(Chardev *chr)
                                  QIO_CHANNEL(s->sioc));
     }
 
-    if (s->ioc) {
-        qio_channel_shutdown(s->ioc, QIO_CHANNEL_SHUTDOWN_BOTH, NULL);
-        if (s->sync_read_inflight == 0) {
-            qio_channel_close(s->ioc, NULL);
+    qemu_mutex_lock(&s->ioc_lock);
+    if (s->read_msgfds_num) {
+        for (i = 0; i < s->read_msgfds_num; i++) {
+            close(s->read_msgfds[i]);
+        }
+        g_free(s->read_msgfds);
+        s->read_msgfds = NULL;
+        s->read_msgfds_num = 0;
+    }
+    ioc = s->ioc;
+    sioc = s->sioc;
+    close_ioc = (s->sync_read_inflight == 0);
+    s->ioc = NULL;
+    s->sioc = NULL;
+    tcp_chr_change_state_locked(s, TCP_CHARDEV_STATE_DISCONNECTED);
+    qemu_mutex_unlock(&s->ioc_lock);
+
+    if (ioc) {
+        qio_channel_shutdown(ioc, QIO_CHANNEL_SHUTDOWN_BOTH, NULL);
+        if (close_ioc) {
+            qio_channel_close(ioc, NULL);
         }
     }
-    object_unref(OBJECT(s->sioc));
-    s->sioc = NULL;
-    object_unref(OBJECT(s->ioc));
-    s->ioc = NULL;
-    tcp_chr_change_state(s, TCP_CHARDEV_STATE_DISCONNECTED);
+    object_unref(OBJECT(sioc));
+    object_unref(OBJECT(ioc));
 }
 
 static const char *qemu_chr_socket_protocol(SocketChardev *s)
@@ -516,13 +601,13 @@ static void tcp_chr_shutdown(Chardev *chr)
     SocketChardev *s = SOCKET_CHARDEV(chr);
     QIOChannel *ioc = NULL;
 
-    qemu_mutex_lock(&chr->chr_write_lock);
+    qemu_mutex_lock(&s->ioc_lock);
     qatomic_set(&s->shutting_down, true);
     if (s->ioc) {
         ioc = s->ioc;
         object_ref(OBJECT(ioc));
     }
-    qemu_mutex_unlock(&chr->chr_write_lock);
+    qemu_mutex_unlock(&s->ioc_lock);
 
     if (ioc) {
         qio_channel_shutdown(ioc, QIO_CHANNEL_SHUTDOWN_BOTH, NULL);
@@ -571,32 +656,57 @@ static gboolean tcp_chr_hup(QIOChannel *channel,
     return G_SOURCE_REMOVE;
 }
 
+static void tcp_chr_wait_readable(QIOChannel *ioc, QIOChannelSocket *sioc)
+{
+#ifndef _WIN32
+    if (sioc && sioc->fd >= 0) {
+        struct pollfd pfd = {
+            .fd = sioc->fd,
+            .events = POLLIN,
+        };
+        int ret;
+
+        do {
+            ret = poll(&pfd, 1, -1);
+        } while (ret < 0 && errno == EINTR);
+        return;
+    }
+#endif
+    qio_channel_wait(ioc, G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL);
+}
+
 static int tcp_chr_sync_read(Chardev *chr, const uint8_t *buf, int len)
 {
     SocketChardev *s = SOCKET_CHARDEV(chr);
     QIOChannel *ioc = NULL;
+    QIOChannelSocket *direct_sioc = NULL;
+    bool do_disconnect;
     int size;
     int saved_errno;
 
-    qemu_mutex_lock(&chr->chr_write_lock);
+    qemu_mutex_lock(&s->ioc_lock);
     if (s->state == TCP_CHARDEV_STATE_CONNECTED &&
         !qatomic_read(&s->shutting_down) &&
         s->ioc) {
         ioc = s->ioc;
+        if (s->sioc && ioc == QIO_CHANNEL(s->sioc)) {
+            direct_sioc = s->sioc;
+        }
         object_ref(OBJECT(ioc));
         object_ref(OBJECT(chr));
         s->sync_read_inflight++;
     }
-    qemu_mutex_unlock(&chr->chr_write_lock);
+    qemu_mutex_unlock(&s->ioc_lock);
 
     if (!ioc) {
         return 0;
     }
 
     /*
-     * Wait for readiness using qio_channel_wait() rather than toggling
-     * O_NONBLOCK on the shared socket fd, so concurrent tcp_chr_write()
-     * callers remain non-blocking and cannot stall chr_write_lock.
+     * Wait for readiness using direct poll() (or qio_channel_wait() for
+     * wrapped TLS/WebSocket channels) rather than toggling O_NONBLOCK on
+     * the shared socket fd, so concurrent tcp_chr_write()/writev() callers
+     * remain non-blocking and cannot stall this reader on chr_write_lock.
      */
     for (;;) {
         bool disconnected;
@@ -606,26 +716,33 @@ static int tcp_chr_sync_read(Chardev *chr, const uint8_t *buf, int len)
         if (size >= 0 || saved_errno != EAGAIN) {
             break;
         }
-        qemu_mutex_lock(&chr->chr_write_lock);
+        qemu_mutex_lock(&s->ioc_lock);
         disconnected = (s->ioc != ioc || qatomic_read(&s->shutting_down));
-        qemu_mutex_unlock(&chr->chr_write_lock);
+        qemu_mutex_unlock(&s->ioc_lock);
         if (disconnected) {
             size = 0;
             saved_errno = 0;
             break;
         }
-        qio_channel_wait(ioc, G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL);
+        tcp_chr_wait_readable(ioc, direct_sioc);
     }
 
-    qemu_mutex_lock(&chr->chr_write_lock);
+    qemu_mutex_lock(&s->ioc_lock);
     assert(s->sync_read_inflight > 0);
     s->sync_read_inflight--;
-    if (size == 0 && s->ioc == ioc && !qatomic_read(&s->shutting_down) &&
-        qemu_in_main_thread()) {
-        /* connection closed */
-        tcp_chr_disconnect_locked(chr);
+    do_disconnect = (size == 0 && s->ioc == ioc &&
+                     !qatomic_read(&s->shutting_down) &&
+                     qemu_in_main_thread());
+    qemu_mutex_unlock(&s->ioc_lock);
+
+    if (do_disconnect) {
+        qemu_mutex_lock(&chr->chr_write_lock);
+        if (s->ioc == ioc && !qatomic_read(&s->shutting_down)) {
+            /* connection closed */
+            tcp_chr_disconnect_locked(chr);
+        }
+        qemu_mutex_unlock(&chr->chr_write_lock);
     }
-    qemu_mutex_unlock(&chr->chr_write_lock);
 
     object_unref(OBJECT(ioc));
 
@@ -715,7 +832,9 @@ static void tcp_chr_connect(void *opaque)
     Chardev *chr = CHARDEV(opaque);
     SocketChardev *s = SOCKET_CHARDEV(opaque);
 
-    tcp_chr_change_state(s, TCP_CHARDEV_STATE_CONNECTED);
+    qemu_mutex_lock(&s->ioc_lock);
+    tcp_chr_change_state_locked(s, TCP_CHARDEV_STATE_CONNECTED);
+    qemu_mutex_unlock(&s->ioc_lock);
     update_ioc_handlers(s);
     qemu_chr_be_event(chr, CHR_EVENT_OPENED);
 }
@@ -871,6 +990,7 @@ static void tcp_chr_websock_init(Chardev *chr)
 {
     SocketChardev *s = SOCKET_CHARDEV(chr);
     QIOChannelWebsock *wioc = NULL;
+    QIOChannel *old_ioc;
     gchar *name;
 
     wioc = qio_channel_websock_new_server(s->ioc);
@@ -878,8 +998,11 @@ static void tcp_chr_websock_init(Chardev *chr)
     name = g_strdup_printf("chardev-websocket-server-%s", chr->label);
     qio_channel_set_name(QIO_CHANNEL(wioc), name);
     g_free(name);
-    object_unref(OBJECT(s->ioc));
+    qemu_mutex_lock(&s->ioc_lock);
+    old_ioc = s->ioc;
     s->ioc = QIO_CHANNEL(wioc);
+    qemu_mutex_unlock(&s->ioc_lock);
+    object_unref(OBJECT(old_ioc));
 
     qio_channel_websock_handshake(wioc, tcp_chr_websock_handshake, chr, NULL);
 }
@@ -938,8 +1061,13 @@ static void tcp_chr_tls_init(Chardev *chr)
                            chr->label);
     qio_channel_set_name(QIO_CHANNEL(tioc), name);
     g_free(name);
-    object_unref(OBJECT(s->ioc));
-    s->ioc = QIO_CHANNEL(tioc);
+    qemu_mutex_lock(&s->ioc_lock);
+    {
+        QIOChannel *old_ioc = s->ioc;
+        s->ioc = QIO_CHANNEL(tioc);
+        qemu_mutex_unlock(&s->ioc_lock);
+        object_unref(OBJECT(old_ioc));
+    }
 
     qio_channel_tls_handshake(tioc,
                               tcp_chr_tls_handshake,
@@ -976,11 +1104,13 @@ static int tcp_chr_new_client(Chardev *chr, QIOChannelSocket *sioc)
         return -1;
     }
 
+    qemu_mutex_lock(&s->ioc_lock);
     qatomic_set(&s->shutting_down, false);
     s->ioc = QIO_CHANNEL(sioc);
     object_ref(OBJECT(sioc));
     s->sioc = sioc;
     object_ref(OBJECT(sioc));
+    qemu_mutex_unlock(&s->ioc_lock);
 
     if (s->registered_yank) {
         yank_register_function(CHARDEV_YANK_INSTANCE(chr->label),
@@ -1192,6 +1322,7 @@ static void char_socket_finalize(Object *obj)
     }
 
     qemu_chr_be_event(chr, CHR_EVENT_CLOSED);
+    qemu_mutex_destroy(&s->ioc_lock);
 }
 
 static void qemu_chr_socket_connected(QIOTask *task, void *opaque)
@@ -1640,6 +1771,7 @@ static void char_socket_class_init(ObjectClass *oc, const void *data)
     cc->chr_open = tcp_chr_open;
     cc->chr_wait_connected = tcp_chr_wait_connected;
     cc->chr_write = tcp_chr_write;
+    cc->chr_writev = tcp_chr_writev;
     cc->chr_sync_read = tcp_chr_sync_read;
     cc->chr_disconnect = tcp_chr_disconnect;
     cc->chr_shutdown = tcp_chr_shutdown;
@@ -1659,10 +1791,18 @@ static void char_socket_class_init(ObjectClass *oc, const void *data)
                                    NULL);
 }
 
+static void char_socket_init(Object *obj)
+{
+    SocketChardev *s = SOCKET_CHARDEV(obj);
+
+    qemu_mutex_init(&s->ioc_lock);
+}
+
 static const TypeInfo char_socket_type_info = {
     .name = TYPE_CHARDEV_SOCKET,
     .parent = TYPE_CHARDEV,
     .instance_size = sizeof(SocketChardev),
+    .instance_init = char_socket_init,
     .instance_finalize = char_socket_finalize,
     .class_init = char_socket_class_init,
 };

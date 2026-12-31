@@ -24,6 +24,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/cutils.h"
+#include "qemu/iov.h"
 #include "monitor/monitor.h"
 #include "monitor/qmp-helpers.h"
 #include "qemu/config-file.h"
@@ -171,6 +172,8 @@ static int qemu_chr_write_buffer(Chardev *s,
             break;
         }
     }
+    int saved_errno = res < 0 ? errno : 0;
+
     if (*offset > 0) {
         /*
          * If some data was written by backend, we should
@@ -179,7 +182,7 @@ static int qemu_chr_write_buffer(Chardev *s,
          * method, thus we'll log the remainder at that time.
          */
         qemu_chr_write_log(s, buf, *offset);
-    } else if (res < 0) {
+    } else if (res < 0 && (write_all || saved_errno != EAGAIN)) {
         /*
          * If a fatal error was reported by the backend,
          * assume this method won't be invoked again with
@@ -188,6 +191,10 @@ static int qemu_chr_write_buffer(Chardev *s,
         qemu_chr_write_log(s, buf, len);
     }
     qemu_mutex_unlock(&s->chr_write_lock);
+
+    if (res < 0) {
+        errno = saved_errno;
+    }
 
     return res;
 }
@@ -226,6 +233,200 @@ int qemu_chr_write(Chardev *s, const uint8_t *buf, int len, bool write_all)
         return res;
     }
     return offset;
+}
+
+ssize_t qemu_chr_writev(Chardev *s, const struct iovec *iov, size_t niov,
+                        bool write_all)
+{
+    ChardevClass *cc = CHARDEV_GET_CLASS(s);
+    struct iovec stack_iov[8];
+    struct iovec *local_iov;
+    struct iovec *cur_iov;
+    unsigned int cur_niov;
+    size_t total;
+    size_t written = 0;
+    ssize_t res = 0;
+
+    if (!niov) {
+        return 0;
+    }
+
+    total = iov_size(iov, niov);
+    if (!total) {
+        return 0;
+    }
+
+    if (replay_mode == REPLAY_MODE_RECORD) {
+        write_all = true;
+    }
+
+    if (qemu_chr_replay(s) && replay_mode != REPLAY_MODE_NONE) {
+        size_t i;
+
+        /*
+         * Coalesce multi-iovec replay writes into a single qemu_chr_write()
+         * call so chr_write_lock spans the entire iov atomically and only a
+         * single replay event is recorded/loaded without inverting lock order.
+         */
+        if (niov == 1 && total <= INT_MAX) {
+            return qemu_chr_write(s, iov[0].iov_base, (int)total, write_all);
+        }
+        if (total <= INT_MAX) {
+            g_autofree uint8_t *flat = g_malloc(total);
+            iov_to_buf(iov, niov, 0, flat, total);
+            return qemu_chr_write(s, flat, (int)total, write_all);
+        }
+
+        for (i = 0; i < niov; i++) {
+            const uint8_t *p = iov[i].iov_base;
+            size_t rem = iov[i].iov_len;
+
+            while (rem > 0) {
+                int chunk = (int)MIN(rem, (size_t)INT_MAX);
+                int r = qemu_chr_write(s, p, chunk, write_all);
+
+                if (r <= 0) {
+                    return (r < 0 && (write_all || written == 0))
+                           ? r : (ssize_t)written;
+                }
+                p += r;
+                rem -= r;
+                written += r;
+                if (!write_all && r < chunk) {
+                    return (ssize_t)written;
+                }
+            }
+        }
+        return written;
+    }
+
+    if (!cc->chr_writev) {
+        size_t i;
+
+        if (!cc->chr_write) {
+            return 0;
+        }
+
+        qemu_mutex_lock(&s->chr_write_lock);
+        for (i = 0; i < niov; i++) {
+            const uint8_t *p = iov[i].iov_base;
+            size_t rem = iov[i].iov_len;
+
+            while (rem > 0) {
+                int chunk = (int)MIN(rem, (size_t)INT_MAX);
+                int r = cc->chr_write(s, p, chunk);
+
+                if (r < 0 && errno == EAGAIN) {
+                    if (write_all) {
+                        if (qemu_in_coroutine()) {
+                            qemu_co_sleep_ns(QEMU_CLOCK_REALTIME, 100000);
+                        } else {
+                            g_usleep(100);
+                        }
+                        continue;
+                    }
+                    res = written > 0 ? (ssize_t)written : -1;
+                    goto fallback_out;
+                }
+                if (r <= 0) {
+                    res = (!write_all && written > 0) ? (ssize_t)written : r;
+                    goto fallback_out;
+                }
+                qemu_chr_write_log(s, p, r);
+                p += r;
+                rem -= r;
+                written += r;
+                if (!write_all && r < chunk) {
+                    res = (ssize_t)written;
+                    goto fallback_out;
+                }
+            }
+        }
+    fallback_out:
+        {
+            int saved_errno = res < 0 ? errno : 0;
+            qemu_mutex_unlock(&s->chr_write_lock);
+            if (res < 0) {
+                errno = saved_errno;
+                return res;
+            }
+        }
+        return written;
+    }
+
+    if (!write_all) {
+        int saved_errno;
+
+        qemu_mutex_lock(&s->chr_write_lock);
+        res = cc->chr_writev(s, iov, niov);
+        saved_errno = res < 0 ? errno : 0;
+        if (res > 0 && s->logfd >= 0) {
+            size_t rem = (size_t)res;
+            size_t j;
+
+            for (j = 0; j < niov && rem > 0; j++) {
+                size_t n = MIN(iov[j].iov_len, rem);
+
+                qemu_chr_write_log(s, iov[j].iov_base, n);
+                rem -= n;
+            }
+        }
+        qemu_mutex_unlock(&s->chr_write_lock);
+        if (res < 0) {
+            errno = saved_errno;
+        }
+        return res;
+    }
+
+    local_iov = niov <= ARRAY_SIZE(stack_iov) ? stack_iov :
+                g_new(struct iovec, niov);
+    cur_niov = iov_copy(local_iov, niov, iov, niov, 0, total);
+    cur_iov = local_iov;
+
+    qemu_mutex_lock(&s->chr_write_lock);
+    while (cur_niov > 0) {
+        res = cc->chr_writev(s, cur_iov, cur_niov);
+        if (res < 0 && errno == EAGAIN) {
+            if (qemu_in_coroutine()) {
+                qemu_co_sleep_ns(QEMU_CLOCK_REALTIME, 100000);
+            } else {
+                g_usleep(100);
+            }
+            continue;
+        }
+        if (res <= 0) {
+            break;
+        }
+        if (s->logfd >= 0) {
+            size_t rem = (size_t)res;
+            unsigned int j;
+
+            for (j = 0; j < cur_niov && rem > 0; j++) {
+                size_t n = MIN(cur_iov[j].iov_len, rem);
+
+                qemu_chr_write_log(s, cur_iov[j].iov_base, n);
+                rem -= n;
+            }
+        }
+        written += res;
+        iov_discard_front(&cur_iov, &cur_niov, res);
+    }
+    int saved_errno = res < 0 ? errno : 0;
+    qemu_mutex_unlock(&s->chr_write_lock);
+
+    if (local_iov != stack_iov) {
+        g_free(local_iov);
+    }
+    if (res < 0) {
+        errno = saved_errno;
+        return res;
+    }
+    return written;
+}
+
+ssize_t qemu_chr_writev_all(Chardev *s, const struct iovec *iov, size_t niov)
+{
+    return qemu_chr_writev(s, iov, niov, true);
 }
 
 int qemu_chr_be_can_write(Chardev *s)

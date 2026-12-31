@@ -99,11 +99,22 @@ struct RemotePort {
     QEMUBH *disconnect_bh;
     /* To serialize writes to fd.  */
     QemuMutex write_mutex;
-    /* Remaining bytes from a partial non-blocking write in rp_try_write().  */
+    /* Remaining bytes from partial or backpressured writes (under write_mutex). */
     struct {
-        uint8_t buf[sizeof(struct rp_pkt_sync)];
+        uint8_t *buf;
+        size_t pos;
         size_t len;
+        size_t cap;
+        QEMUTimer *timer;
     } pending_tx;
+
+    /* Buffered stream reader for rp_protocol_thread().  */
+#define RP_RX_BUF_SIZE (64 * 1024)
+    struct {
+        uint8_t *buf;
+        size_t pos;
+        size_t len;
+    } rx_buf;
 
     char *chrdev_id;
     struct rp_peer_state peer;
@@ -133,6 +144,7 @@ struct RemotePort {
         unsigned int wpos;
         unsigned int rpos;
         unsigned int in_flight;
+        unsigned int process_depth;
         uint64_t session_gen;
     } rx_queue;
 
@@ -181,6 +193,7 @@ void rp_advance_min_clk(RemotePort *s, int64_t ts);
 void rp_process(RemotePort *s);
 
 ssize_t rp_write(RemotePort *s, const void *buf, size_t count);
+ssize_t rp_writev(RemotePort *s, const struct iovec *iov, size_t niov);
 
 struct rp_peer_state *rp_get_peer(RemotePort *s);
 

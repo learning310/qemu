@@ -10,6 +10,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/coroutine.h"
+#include "qemu/iov.h"
 #include "system/system.h"
 #include "chardev/char.h"
 #include "system/cpus.h"
@@ -38,6 +40,7 @@
      OBJECT_CLASS_CHECK(RemotePortClass, (klass), TYPE_REMOTE_PORT)
 
 static void rp_event_read_and_process(RemotePort *s);
+static void rp_pending_tx_reset_locked(RemotePort *s);
 
 static void sync_timer_hit(void *opaque);
 
@@ -182,9 +185,10 @@ static void rp_disconnect_bh(void *opaque)
                 qatomic_store_release(&s->thread_started, false);
             }
             event_notifier_test_and_clear(&s->event_notifier);
+            s->rx_buf.pos = 0;
+            s->rx_buf.len = 0;
             qemu_mutex_lock(&s->rsp_mutex);
             qatomic_store_release(&s->hello_received, false);
-            qatomic_store_release(&s->pending_tx.len, 0);
             s->rx_queue.rpos = 0;
             s->rx_queue.wpos = 0;
             s->rx_queue.in_flight = 0;
@@ -194,6 +198,12 @@ static void rp_disconnect_bh(void *opaque)
                 rp_dpkt_invalidate(&s->rspqueue);
             }
             qemu_mutex_unlock(&s->rsp_mutex);
+            qemu_mutex_lock(&s->write_mutex);
+            rp_pending_tx_reset_locked(s);
+            qemu_mutex_unlock(&s->write_mutex);
+            if (s->pending_tx.timer) {
+                timer_del(s->pending_tx.timer);
+            }
             qemu_chr_fe_disconnect(&s->chr);
             rp_reset_child_sessions(s);
         }
@@ -230,67 +240,318 @@ static void rp_handle_disconnect(RemotePort *s, const char *reason)
 
 static ssize_t rp_recv(RemotePort *s, void *buf, size_t count)
 {
-    ssize_t r;
+    uint8_t *dst = buf;
+    size_t rem = count;
 
-    r = qemu_chr_fe_read_all(&s->chr, buf, count);
-    if (r <= 0) {
-        return r;
+    if (!count) {
+        return 0;
     }
-    if (r != count) {
+
+    /* Drain any bytes already buffered in rx_buf. */
+    if (s->rx_buf.pos < s->rx_buf.len) {
+        size_t avail = s->rx_buf.len - s->rx_buf.pos;
+        size_t take = MIN(avail, rem);
+
+        memcpy(dst, s->rx_buf.buf + s->rx_buf.pos, take);
+        s->rx_buf.pos += take;
+        if (s->rx_buf.pos == s->rx_buf.len) {
+            s->rx_buf.pos = 0;
+            s->rx_buf.len = 0;
+        }
+        dst += take;
+        rem -= take;
+        if (!rem) {
+            return count;
+        }
+    }
+
+    /* Large reads bypass rx_buf directly into the destination packet buffer. */
+    if (rem >= RP_RX_BUF_SIZE) {
+        while (rem > 0) {
+            int r = qemu_chr_fe_read_some(&s->chr, dst,
+                                          (int)MIN(rem, (size_t)INT_MAX));
+            if (r == 0) {
+                if (rem == count) {
+                    return 0;
+                }
+                if (!qatomic_read(&s->finalizing) &&
+                    !qatomic_read(&s->peer_disconnected)) {
+                    error_report("%s: Bad read, expected %zu but got %zu",
+                                 s->prefix, count, count - rem);
+                    rp_handle_disconnect(s, "Bad read");
+                }
+                return -1;
+            }
+            if (r < 0) {
+                return r;
+            }
+            dst += r;
+            rem -= r;
+        }
+        return count;
+    }
+
+    /* Refill rx_buf in chunks to amortize read syscalls across packets. */
+    while (rem > 0) {
+        int r = qemu_chr_fe_read_some(&s->chr, s->rx_buf.buf, RP_RX_BUF_SIZE);
+        size_t take;
+
+        if (r == 0) {
+            if (rem == count) {
+                return 0;
+            }
+            if (!qatomic_read(&s->finalizing) &&
+                !qatomic_read(&s->peer_disconnected)) {
+                error_report("%s: Bad read, expected %zu but got %zu",
+                             s->prefix, count, count - rem);
+                rp_handle_disconnect(s, "Bad read");
+            }
+            return -1;
+        }
+        if (r < 0) {
+            return r;
+        }
+        take = MIN((size_t)r, rem);
+        memcpy(dst, s->rx_buf.buf, take);
+        dst += take;
+        rem -= take;
+        if (take < (size_t)r) {
+            s->rx_buf.pos = take;
+            s->rx_buf.len = (size_t)r;
+        }
+    }
+
+    return count;
+}
+
+/* Caller must hold s->write_mutex (or thread must be stopped).  */
+static void rp_pending_tx_reset_locked(RemotePort *s)
+{
+    g_clear_pointer(&s->pending_tx.buf, g_free);
+    s->pending_tx.pos = 0;
+    s->pending_tx.cap = 0;
+    qatomic_store_release(&s->pending_tx.len, 0);
+}
+
+/* Cap buffered backpressured TX to avoid unbounded host RAM growth (OOM). */
+#define RP_PENDING_TX_MAX_BYTES (2 * (size_t)RP_MAX_PKT_LEN)
+
+static void rp_handle_pending_tx_overflow(RemotePort *s, size_t cur_len,
+                                          size_t extra)
+{
+    if (qatomic_read(&s->finalizing) || qatomic_read(&s->peer_disconnected)) {
+        return;
+    }
+    error_report("%s: Pending TX buffer overflow (queued=%zu extra=%zu max=%zu)",
+                 s->prefix, cur_len, extra, RP_PENDING_TX_MAX_BYTES);
+    rp_handle_disconnect(s, "Pending TX overflow");
+}
+
+/* Caller must hold s->write_mutex.  */
+static bool rp_pending_tx_reserve_locked(RemotePort *s, size_t extra)
+{
+    size_t len = s->pending_tx.len;
+    size_t needed;
+
+    if (extra > RP_PENDING_TX_MAX_BYTES ||
+        len > RP_PENDING_TX_MAX_BYTES - extra) {
+        return false;
+    }
+
+    if (!len) {
+        s->pending_tx.pos = 0;
+    } else if (s->pending_tx.pos > 0 &&
+               (extra > s->pending_tx.cap ||
+                s->pending_tx.pos + len > s->pending_tx.cap - extra)) {
+        memmove(s->pending_tx.buf, s->pending_tx.buf + s->pending_tx.pos, len);
+        s->pending_tx.pos = 0;
+    }
+
+    needed = s->pending_tx.pos + len + extra;
+    if (needed > s->pending_tx.cap) {
+        size_t new_cap = s->pending_tx.cap ? s->pending_tx.cap * 2 : 4096;
+
+        if (new_cap < needed) {
+            new_cap = needed;
+        }
+        if (new_cap > RP_PENDING_TX_MAX_BYTES) {
+            new_cap = RP_PENDING_TX_MAX_BYTES;
+        }
+        s->pending_tx.buf = g_realloc(s->pending_tx.buf, new_cap);
+        s->pending_tx.cap = new_cap;
+    }
+    return true;
+}
+
+/* Caller must hold s->write_mutex.  */
+static bool rp_pending_tx_append_locked(RemotePort *s, const void *buf,
+                                        size_t count)
+{
+    size_t len = s->pending_tx.len;
+
+    if (!count) {
+        return true;
+    }
+    if (!rp_pending_tx_reserve_locked(s, count)) {
+        return false;
+    }
+    memcpy(s->pending_tx.buf + s->pending_tx.pos + len, buf, count);
+    qatomic_store_release(&s->pending_tx.len, len + count);
+    return true;
+}
+
+/* Caller must hold s->write_mutex.  */
+static bool rp_pending_tx_append_iov_locked(RemotePort *s,
+                                            const struct iovec *iov,
+                                            size_t niov, size_t skip)
+{
+    size_t total = iov_size(iov, niov);
+    size_t rem;
+
+    if (skip >= total) {
+        return true;
+    }
+    rem = total - skip;
+    if (!rp_pending_tx_reserve_locked(s, rem)) {
+        return false;
+    }
+    iov_to_buf(iov, niov, skip,
+               s->pending_tx.buf + s->pending_tx.pos + s->pending_tx.len, rem);
+    qatomic_store_release(&s->pending_tx.len, s->pending_tx.len + rem);
+    return true;
+}
+
+/* Caller must hold s->write_mutex.  */
+static bool rp_pending_tx_append_zeros_locked(RemotePort *s, size_t zero_len)
+{
+    size_t len = s->pending_tx.len;
+
+    if (!zero_len) {
+        return true;
+    }
+    if (!rp_pending_tx_reserve_locked(s, zero_len)) {
+        return false;
+    }
+    memset(s->pending_tx.buf + s->pending_tx.pos + len, 0, zero_len);
+    qatomic_store_release(&s->pending_tx.len, len + zero_len);
+    return true;
+}
+
+static bool rp_in_rx_process(RemotePort *s)
+{
+    return bql_locked() && qatomic_read(&s->rx_queue.process_depth) > 0;
+}
+
+/*
+ * Caller must hold s->write_mutex.
+ * Returns 0 when pending_tx is empty, 1 when backpressured (EAGAIN),
+ * or -1 on fatal error / disconnect.
+ */
+static int rp_flush_pending_tx_nb_locked(RemotePort *s)
+{
+    while (s->pending_tx.len > 0) {
+        ssize_t r;
+
         if (qatomic_read(&s->finalizing) ||
             qatomic_read(&s->peer_disconnected)) {
             return -1;
         }
-        error_report("%s: Bad read, expected %zd but got %zd",
-                     s->prefix, count, r);
-        rp_handle_disconnect(s, "Bad read");
-        return -1;
-    }
 
-    return r;
-}
-
-/* Caller must hold s->write_mutex.  Returns 0 on success, -1 on error.  */
-static int rp_flush_pending_tx_locked(RemotePort *s)
-{
-    size_t expected = qatomic_load_acquire(&s->pending_tx.len);
-    ssize_t r;
-
-    if (!expected) {
-        return 0;
-    }
-
-    r = qemu_chr_fe_write_all(&s->chr, s->pending_tx.buf, expected);
-    qatomic_store_release(&s->pending_tx.len, 0);
-    if (r != (ssize_t)expected) {
-        if (!qatomic_read(&s->finalizing) &&
-            !qatomic_read(&s->peer_disconnected)) {
-            error_report("%s: Short pending write r=%zd expected=%zu",
-                         s->prefix, r, expected);
+        r = qemu_chr_fe_write(&s->chr, s->pending_tx.buf + s->pending_tx.pos,
+                              s->pending_tx.len);
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return 1;
         }
-        return -1;
+        if (r <= 0) {
+            if (!qatomic_read(&s->finalizing) &&
+                !qatomic_read(&s->peer_disconnected)) {
+                error_report("%s: Short pending write r=%zd expected=%zu",
+                             s->prefix, r, s->pending_tx.len);
+            }
+            rp_pending_tx_reset_locked(s);
+            return -1;
+        }
+
+        s->pending_tx.pos += (size_t)r;
+        qatomic_store_release(&s->pending_tx.len,
+                              s->pending_tx.len - (size_t)r);
+        if (s->pending_tx.len == 0) {
+            s->pending_tx.pos = 0;
+            if (s->pending_tx.cap > 65536) {
+                g_clear_pointer(&s->pending_tx.buf, g_free);
+                s->pending_tx.cap = 0;
+            }
+        }
     }
     return 0;
 }
 
-static void rp_flush_pending_tx(RemotePort *s)
+static int rp_flush_pending_tx(RemotePort *s)
 {
     int ret;
 
     if (qatomic_read(&s->finalizing) || qatomic_read(&s->peer_disconnected)) {
-        return;
+        return -1;
     }
     if (!qatomic_load_acquire(&s->pending_tx.len)) {
-        return;
+        return 0;
     }
 
     qemu_mutex_lock(&s->write_mutex);
-    ret = rp_flush_pending_tx_locked(s);
+    ret = rp_flush_pending_tx_nb_locked(s);
     qemu_mutex_unlock(&s->write_mutex);
     if (ret < 0 &&
         !qatomic_read(&s->finalizing) &&
         !qatomic_read(&s->peer_disconnected)) {
         rp_handle_disconnect(s, "Short write");
+    }
+    return ret;
+}
+
+static void rp_write_backoff(RemotePort *s)
+{
+    if (bql_locked() && qatomic_read(&s->rx_queue.process_depth) == 0) {
+        if (qatomic_read(&s->rx_queue.wpos) != qatomic_read(&s->rx_queue.rpos)) {
+            rp_event_read_and_process(s);
+            return;
+        }
+        if (qatomic_load_acquire(&s->pending_tx.len) > 0 &&
+            rp_flush_pending_tx(s) <= 0) {
+            return;
+        }
+    }
+
+    if (qemu_in_coroutine()) {
+        qemu_co_sleep_ns(QEMU_CLOCK_REALTIME, 100000);
+    } else {
+        g_usleep(100);
+    }
+}
+
+static int rp_wait_flush_pending_tx(RemotePort *s)
+{
+    while (true) {
+        int ret;
+
+        if (qatomic_read(&s->finalizing) ||
+            qatomic_read(&s->peer_disconnected)) {
+            return -1;
+        }
+
+        qemu_mutex_lock(&s->write_mutex);
+        ret = rp_flush_pending_tx_nb_locked(s);
+        qemu_mutex_unlock(&s->write_mutex);
+        if (ret == 0) {
+            return 0;
+        }
+        if (ret < 0) {
+            if (!qatomic_read(&s->finalizing) &&
+                !qatomic_read(&s->peer_disconnected)) {
+                rp_handle_disconnect(s, "Short write");
+            }
+            return -1;
+        }
+        rp_write_backoff(s);
     }
 }
 
@@ -298,21 +559,92 @@ ssize_t rp_write(RemotePort *s, const void *buf, size_t count)
 {
     ssize_t r;
 
-    if (qatomic_read(&s->finalizing) || qatomic_read(&s->peer_disconnected)) {
-        return -1;
+    if (!count) {
+        return 0;
     }
 
-    qemu_mutex_lock(&s->write_mutex);
-    if (rp_flush_pending_tx_locked(s) < 0) {
-        qemu_mutex_unlock(&s->write_mutex);
-        if (!qatomic_read(&s->finalizing) &&
-            !qatomic_read(&s->peer_disconnected)) {
-            rp_handle_disconnect(s, "Short write");
+    while (true) {
+        int flush_ret;
+
+        if (qatomic_read(&s->finalizing) ||
+            qatomic_read(&s->peer_disconnected)) {
+            return -1;
         }
-        return -1;
+
+        qemu_mutex_lock(&s->write_mutex);
+        flush_ret = rp_flush_pending_tx_nb_locked(s);
+        if (flush_ret < 0) {
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!qatomic_read(&s->finalizing) &&
+                !qatomic_read(&s->peer_disconnected)) {
+                rp_handle_disconnect(s, "Short write");
+            }
+            return -1;
+        }
+        if (flush_ret > 0) {
+            size_t cur_len = s->pending_tx.len;
+            bool ok = rp_pending_tx_append_locked(s, buf, count);
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!ok) {
+                if (rp_in_rx_process(s)) {
+                    rp_handle_pending_tx_overflow(s, cur_len, count);
+                    return -1;
+                }
+                rp_write_backoff(s);
+                continue;
+            }
+            if (rp_in_rx_process(s)) {
+                smp_mb();
+                event_notifier_set(&s->event_notifier);
+                rp_wake_rx_waiter(s);
+                return count;
+            }
+            return rp_wait_flush_pending_tx(s) < 0 ? -1 : (ssize_t)count;
+        }
+
+        r = qemu_chr_fe_write(&s->chr, buf, count);
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            size_t cur_len = s->pending_tx.len;
+            bool ok = rp_pending_tx_append_locked(s, buf, count);
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!ok) {
+                if (rp_in_rx_process(s)) {
+                    rp_handle_pending_tx_overflow(s, cur_len, count);
+                    return -1;
+                }
+                rp_write_backoff(s);
+                continue;
+            }
+            if (rp_in_rx_process(s)) {
+                smp_mb();
+                event_notifier_set(&s->event_notifier);
+                rp_wake_rx_waiter(s);
+                return count;
+            }
+            return rp_wait_flush_pending_tx(s) < 0 ? -1 : (ssize_t)count;
+        }
+        if (r > 0 && (size_t)r < count) {
+            size_t cur_len = s->pending_tx.len;
+            size_t rem = count - (size_t)r;
+            bool ok = rp_pending_tx_append_locked(s, (const uint8_t *)buf + r,
+                                                  rem);
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!ok) {
+                rp_handle_pending_tx_overflow(s, cur_len, rem);
+                return -1;
+            }
+            if (rp_in_rx_process(s)) {
+                smp_mb();
+                event_notifier_set(&s->event_notifier);
+                rp_wake_rx_waiter(s);
+                return count;
+            }
+            return rp_wait_flush_pending_tx(s) < 0 ? -1 : (ssize_t)count;
+        }
+        qemu_mutex_unlock(&s->write_mutex);
+        break;
     }
-    r = qemu_chr_fe_write_all(&s->chr, buf, count);
-    qemu_mutex_unlock(&s->write_mutex);
+
     if (r <= 0) {
         if (qatomic_read(&s->finalizing) ||
             qatomic_read(&s->peer_disconnected)) {
@@ -330,6 +662,120 @@ ssize_t rp_write(RemotePort *s, const void *buf, size_t count)
         }
         error_report("%s: Short write r=%zd expected=%zd",
                      s->prefix, r, count);
+        rp_handle_disconnect(s, "Short write");
+        return -1;
+    }
+    return r;
+}
+
+ssize_t rp_writev(RemotePort *s, const struct iovec *iov, size_t niov)
+{
+    size_t total;
+    ssize_t r;
+
+    total = iov_size(iov, niov);
+    if (!total) {
+        return 0;
+    }
+
+    while (true) {
+        int flush_ret;
+
+        if (qatomic_read(&s->finalizing) ||
+            qatomic_read(&s->peer_disconnected)) {
+            return -1;
+        }
+
+        qemu_mutex_lock(&s->write_mutex);
+        flush_ret = rp_flush_pending_tx_nb_locked(s);
+        if (flush_ret < 0) {
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!qatomic_read(&s->finalizing) &&
+                !qatomic_read(&s->peer_disconnected)) {
+                rp_handle_disconnect(s, "Short write");
+            }
+            return -1;
+        }
+        if (flush_ret > 0) {
+            size_t cur_len = s->pending_tx.len;
+            bool ok = rp_pending_tx_append_iov_locked(s, iov, niov, 0);
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!ok) {
+                if (rp_in_rx_process(s)) {
+                    rp_handle_pending_tx_overflow(s, cur_len, total);
+                    return -1;
+                }
+                rp_write_backoff(s);
+                continue;
+            }
+            if (rp_in_rx_process(s)) {
+                smp_mb();
+                event_notifier_set(&s->event_notifier);
+                rp_wake_rx_waiter(s);
+                return total;
+            }
+            return rp_wait_flush_pending_tx(s) < 0 ? -1 : (ssize_t)total;
+        }
+
+        r = qemu_chr_fe_writev(&s->chr, iov, niov);
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            size_t cur_len = s->pending_tx.len;
+            bool ok = rp_pending_tx_append_iov_locked(s, iov, niov, 0);
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!ok) {
+                if (rp_in_rx_process(s)) {
+                    rp_handle_pending_tx_overflow(s, cur_len, total);
+                    return -1;
+                }
+                rp_write_backoff(s);
+                continue;
+            }
+            if (rp_in_rx_process(s)) {
+                smp_mb();
+                event_notifier_set(&s->event_notifier);
+                rp_wake_rx_waiter(s);
+                return total;
+            }
+            return rp_wait_flush_pending_tx(s) < 0 ? -1 : (ssize_t)total;
+        }
+        if (r > 0 && (size_t)r < total) {
+            size_t cur_len = s->pending_tx.len;
+            size_t rem = total - (size_t)r;
+            bool ok = rp_pending_tx_append_iov_locked(s, iov, niov, (size_t)r);
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!ok) {
+                rp_handle_pending_tx_overflow(s, cur_len, rem);
+                return -1;
+            }
+            if (rp_in_rx_process(s)) {
+                smp_mb();
+                event_notifier_set(&s->event_notifier);
+                rp_wake_rx_waiter(s);
+                return total;
+            }
+            return rp_wait_flush_pending_tx(s) < 0 ? -1 : (ssize_t)total;
+        }
+        qemu_mutex_unlock(&s->write_mutex);
+        break;
+    }
+
+    if (r <= 0) {
+        if (qatomic_read(&s->finalizing) ||
+            qatomic_read(&s->peer_disconnected)) {
+            return -1;
+        }
+        error_report("%s: Disconnected r=%zd niov=%zu total=%zu",
+                     s->prefix, r, niov, total);
+        rp_handle_disconnect(s, "Bad write");
+        return -1;
+    }
+    if (r != (ssize_t)total) {
+        if (qatomic_read(&s->finalizing) ||
+            qatomic_read(&s->peer_disconnected)) {
+            return -1;
+        }
+        error_report("%s: Short write r=%zd expected=%zu",
+                     s->prefix, r, total);
         rp_handle_disconnect(s, "Short write");
         return -1;
     }
@@ -366,10 +812,13 @@ static ssize_t rp_try_write(RemotePort *s, const void *buf, size_t count)
     if (r > 0 && (size_t)r < count) {
         size_t rem = count - (size_t)r;
 
-        assert(rem <= sizeof(s->pending_tx.buf));
-        memcpy(s->pending_tx.buf, (const uint8_t *)buf + r, rem);
-        qatomic_store_release(&s->pending_tx.len, rem);
+        size_t cur_len = s->pending_tx.len;
+        bool ok = rp_pending_tx_append_locked(s, (const uint8_t *)buf + r, rem);
         qemu_mutex_unlock(&s->write_mutex);
+        if (!ok) {
+            rp_handle_pending_tx_overflow(s, cur_len, rem);
+            return -1;
+        }
         event_notifier_set(&s->event_notifier);
         return count;
     }
@@ -767,15 +1216,224 @@ static void rp_say_hello(RemotePort *s)
     };
     uint32_t caps_out[ARRAY_SIZE(caps)];
     struct rp_pkt_hello pkt = {0};
-    uint8_t buf[sizeof(pkt) + sizeof(caps_out)];
+    struct iovec iov[2];
     size_t len;
 
     len = rp_encode_hello_caps(rp_new_id(s), 0, &pkt, RP_VERSION_MAJOR,
                                RP_VERSION_MINOR,
                                caps, caps_out, ARRAY_SIZE(caps));
-    memcpy(buf, &pkt, len);
-    memcpy(buf + len, caps_out, sizeof(caps_out));
-    rp_write(s, buf, len + sizeof(caps_out));
+    iov[0].iov_base = &pkt;
+    iov[0].iov_len = len;
+    iov[1].iov_base = caps_out;
+    iov[1].iov_len = sizeof(caps_out);
+    rp_writev(s, iov, ARRAY_SIZE(iov));
+}
+
+static const uint8_t rp_zero_buf[64 * 1024];
+
+static void rp_write_hdr_and_zeros(RemotePort *s, const void *hdr,
+                                   size_t hdr_len, size_t zero_len)
+{
+    struct iovec iov[16];
+    size_t rem = zero_len;
+    size_t expected = hdr_len + zero_len;
+    size_t written = 0;
+    ssize_t r;
+
+    if (zero_len <= sizeof(rp_zero_buf)) {
+        iov[0].iov_base = (void *)hdr;
+        iov[0].iov_len = hdr_len;
+        iov[1].iov_base = (void *)rp_zero_buf;
+        iov[1].iov_len = zero_len;
+        rp_writev(s, iov, 2);
+        return;
+    }
+
+    while (true) {
+        unsigned int niov = 0;
+        size_t batch_len = 0;
+
+        if (qatomic_read(&s->finalizing) ||
+            qatomic_read(&s->peer_disconnected)) {
+            return;
+        }
+
+        int flush_ret;
+
+        qemu_mutex_lock(&s->write_mutex);
+        flush_ret = rp_flush_pending_tx_nb_locked(s);
+        if (flush_ret < 0) {
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!qatomic_read(&s->finalizing) &&
+                !qatomic_read(&s->peer_disconnected)) {
+                rp_handle_disconnect(s, "Short write");
+            }
+            return;
+        }
+        if (flush_ret > 0) {
+            size_t cur_len = s->pending_tx.len;
+            bool ok = rp_pending_tx_reserve_locked(s, hdr_len + zero_len) &&
+                      rp_pending_tx_append_locked(s, hdr, hdr_len) &&
+                      rp_pending_tx_append_zeros_locked(s, zero_len);
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!ok) {
+                if (rp_in_rx_process(s)) {
+                    rp_handle_pending_tx_overflow(s, cur_len,
+                                                  hdr_len + zero_len);
+                    return;
+                }
+                rp_write_backoff(s);
+                continue;
+            }
+            if (rp_in_rx_process(s)) {
+                smp_mb();
+                event_notifier_set(&s->event_notifier);
+                rp_wake_rx_waiter(s);
+                return;
+            }
+            rp_wait_flush_pending_tx(s);
+            return;
+        }
+
+        iov[niov].iov_base = (void *)hdr;
+        iov[niov].iov_len = hdr_len;
+        batch_len += hdr_len;
+        niov++;
+        while (niov < ARRAY_SIZE(iov) && rem > 0) {
+            size_t chunk = MIN(rem, sizeof(rp_zero_buf));
+
+            iov[niov].iov_base = (void *)rp_zero_buf;
+            iov[niov].iov_len = chunk;
+            batch_len += chunk;
+            rem -= chunk;
+            niov++;
+        }
+
+        r = qemu_chr_fe_writev(&s->chr, iov, niov);
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            size_t cur_len = s->pending_tx.len;
+            bool ok = rp_pending_tx_reserve_locked(s, hdr_len + zero_len) &&
+                      rp_pending_tx_append_locked(s, hdr, hdr_len) &&
+                      rp_pending_tx_append_zeros_locked(s, zero_len);
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!ok) {
+                if (rp_in_rx_process(s)) {
+                    rp_handle_pending_tx_overflow(s, cur_len,
+                                                  hdr_len + zero_len);
+                    return;
+                }
+                rem = zero_len;
+                rp_write_backoff(s);
+                continue;
+            }
+            if (rp_in_rx_process(s)) {
+                smp_mb();
+                event_notifier_set(&s->event_notifier);
+                rp_wake_rx_waiter(s);
+                return;
+            }
+            rp_wait_flush_pending_tx(s);
+            return;
+        }
+        if (r > 0 && (size_t)r < batch_len) {
+            size_t cur_len = s->pending_tx.len;
+            size_t extra = (batch_len - (size_t)r) + rem;
+            bool ok = rp_pending_tx_reserve_locked(s, extra) &&
+                      rp_pending_tx_append_iov_locked(s, iov, niov, (size_t)r) &&
+                      rp_pending_tx_append_zeros_locked(s, rem);
+            qemu_mutex_unlock(&s->write_mutex);
+            if (!ok) {
+                rp_handle_pending_tx_overflow(s, cur_len, extra);
+                return;
+            }
+            if (rp_in_rx_process(s)) {
+                smp_mb();
+                event_notifier_set(&s->event_notifier);
+                rp_wake_rx_waiter(s);
+                return;
+            }
+            rp_wait_flush_pending_tx(s);
+            return;
+        }
+        if (r <= 0 || (size_t)r != batch_len) {
+            qemu_mutex_unlock(&s->write_mutex);
+            goto err_out;
+        }
+        written += (size_t)r;
+
+        while (rem > 0) {
+            niov = 0;
+            batch_len = 0;
+            while (niov < ARRAY_SIZE(iov) && rem > 0) {
+                size_t chunk = MIN(rem, sizeof(rp_zero_buf));
+
+                iov[niov].iov_base = (void *)rp_zero_buf;
+                iov[niov].iov_len = chunk;
+                batch_len += chunk;
+                rem -= chunk;
+                niov++;
+            }
+            r = qemu_chr_fe_writev(&s->chr, iov, niov);
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                size_t cur_len = s->pending_tx.len;
+                size_t extra = batch_len + rem;
+                bool ok = rp_pending_tx_append_zeros_locked(s, extra);
+                qemu_mutex_unlock(&s->write_mutex);
+                if (!ok) {
+                    rp_handle_pending_tx_overflow(s, cur_len, extra);
+                    return;
+                }
+                if (rp_in_rx_process(s)) {
+                    smp_mb();
+                    event_notifier_set(&s->event_notifier);
+                    rp_wake_rx_waiter(s);
+                    return;
+                }
+                rp_wait_flush_pending_tx(s);
+                return;
+            }
+            if (r > 0 && (size_t)r < batch_len) {
+                size_t cur_len = s->pending_tx.len;
+                size_t extra = (batch_len - (size_t)r) + rem;
+                bool ok = rp_pending_tx_append_zeros_locked(s, extra);
+                qemu_mutex_unlock(&s->write_mutex);
+                if (!ok) {
+                    rp_handle_pending_tx_overflow(s, cur_len, extra);
+                    return;
+                }
+                if (rp_in_rx_process(s)) {
+                    smp_mb();
+                    event_notifier_set(&s->event_notifier);
+                    rp_wake_rx_waiter(s);
+                    return;
+                }
+                rp_wait_flush_pending_tx(s);
+                return;
+            }
+            if (r <= 0 || (size_t)r != batch_len) {
+                qemu_mutex_unlock(&s->write_mutex);
+                goto err_out;
+            }
+            written += (size_t)r;
+        }
+
+        qemu_mutex_unlock(&s->write_mutex);
+        return;
+    }
+
+err_out:
+    if (qatomic_read(&s->finalizing) || qatomic_read(&s->peer_disconnected)) {
+        return;
+    }
+    if (r <= 0) {
+        error_report("%s: Disconnected r=%zd written=%zu expected=%zu",
+                     s->prefix, r, written, expected);
+        rp_handle_disconnect(s, "Bad write");
+    } else {
+        error_report("%s: Short write written=%zu expected=%zu",
+                     s->prefix, written, expected);
+        rp_handle_disconnect(s, "Short write");
+    }
 }
 
 static void rp_send_error_resp(RemotePort *s, struct rp_pkt *pkt)
@@ -788,6 +1446,7 @@ static void rp_send_error_resp(RemotePort *s, struct rp_pkt *pkt)
     case RP_CMD_read:
     case RP_CMD_write: {
         struct rp_encode_busaccess_in in;
+        struct rp_pkt_busaccess_ext_base rsp = {0};
         size_t data_len = 0;
         size_t enclen;
 
@@ -804,17 +1463,10 @@ static void rp_send_error_resp(RemotePort *s, struct rp_pkt *pkt)
                 in.size = 0;
             }
         }
+        enclen = rp_encode_busaccess(&s->peer, &rsp, &in);
         if (data_len) {
-            g_autofree uint8_t *buf = g_malloc0(
-                sizeof(struct rp_pkt_busaccess_ext_base) + data_len);
-            struct rp_pkt_busaccess_ext_base *rsp = (void *)buf;
-
-            enclen = rp_encode_busaccess(&s->peer, rsp, &in);
-            rp_write(s, buf, enclen);
+            rp_write_hdr_and_zeros(s, &rsp, enclen - data_len, data_len);
         } else {
-            struct rp_pkt_busaccess_ext_base rsp = {0};
-
-            enclen = rp_encode_busaccess(&s->peer, &rsp, &in);
             rp_write(s, &rsp, enclen);
         }
         break;
@@ -922,6 +1574,7 @@ void rp_process(RemotePort *s)
         s->rx_queue.rpos %= ARRAY_SIZE(s->rx_queue.pkt);
         qemu_mutex_unlock(&s->rsp_mutex);
 
+        qatomic_fetch_inc(&s->rx_queue.process_depth);
         if (pkt->hdr.dev >= ARRAY_SIZE(s->devs)) {
             rp_send_error_resp(s, pkt);
         } else {
@@ -951,6 +1604,7 @@ void rp_process(RemotePort *s)
                 break;
             }
         }
+        qatomic_fetch_dec(&s->rx_queue.process_depth);
 
         qemu_mutex_lock(&s->rsp_mutex);
         if (s->rx_queue.session_gen == session_gen) {
@@ -969,6 +1623,22 @@ static void rp_event_read_and_process(RemotePort *s)
 
     rp_flush_pending_tx(s);
     rp_process(s);
+    if (rp_flush_pending_tx(s) > 0) {
+        if (s->pending_tx.timer && !qatomic_read(&s->finalizing) &&
+            !qatomic_read(&s->peer_disconnected)) {
+            timer_mod(s->pending_tx.timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 1);
+        }
+    } else if (s->pending_tx.timer) {
+        timer_del(s->pending_tx.timer);
+    }
+}
+
+static void rp_pending_tx_timer_cb(void *opaque)
+{
+    RemotePort *s = opaque;
+
+    rp_event_read_and_process(s);
 }
 
 static void rp_event_read_cb(EventNotifier *n)
@@ -1333,6 +2003,8 @@ static void rp_start_session(RemotePort *s)
 
     s->peer.clk_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     qatomic_set(&s->min_clk, 0);
+    s->rx_buf.pos = 0;
+    s->rx_buf.len = 0;
 
     rp_say_hello(s);
     if (!qatomic_read(&s->peer_disconnected)) {
@@ -1360,6 +2032,8 @@ static void rp_reset_session_for_reconnect(RemotePort *s)
         qatomic_store_release(&s->thread_started, false);
     }
     event_notifier_test_and_clear(&s->event_notifier);
+    s->rx_buf.pos = 0;
+    s->rx_buf.len = 0;
 
     s->peer.clk_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     qatomic_set(&s->min_clk, 0);
@@ -1372,7 +2046,6 @@ static void rp_reset_session_for_reconnect(RemotePort *s)
     qemu_mutex_lock(&s->rsp_mutex);
     qatomic_store_release(&s->hello_received, false);
     qatomic_set(&s->doing_sync, false);
-    qatomic_store_release(&s->pending_tx.len, 0);
     s->rx_queue.rpos = 0;
     s->rx_queue.wpos = 0;
     s->rx_queue.in_flight = 0;
@@ -1392,6 +2065,12 @@ static void rp_reset_session_for_reconnect(RemotePort *s)
     }
     qatomic_set(&s->peer_disconnected, false);
     qemu_mutex_unlock(&s->rsp_mutex);
+    qemu_mutex_lock(&s->write_mutex);
+    rp_pending_tx_reset_locked(s);
+    qemu_mutex_unlock(&s->write_mutex);
+    if (s->pending_tx.timer) {
+        timer_del(s->pending_tx.timer);
+    }
     rp_reset_child_sessions(s);
 }
 
@@ -1487,13 +2166,18 @@ static void rp_realize(DeviceState *dev, Error **errp)
      * change.
      */
     s->sync.quantum = s->peer.local_cfg.quantum;
-
     s->sync.ptimer = ptimer_init(sync_timer_hit, s, PTIMER_POLICY_LEGACY);
 
     /* The Sync-quantum is expressed in nano-seconds.  */
     ptimer_transaction_begin(s->sync.ptimer);
     ptimer_set_freq(s->sync.ptimer, 1000 * 1000 * 1000);
     ptimer_transaction_commit(s->sync.ptimer);
+    s->pending_tx.timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                       rp_pending_tx_timer_cb, s);
+
+    s->rx_buf.buf = g_malloc(RP_RX_BUF_SIZE);
+    s->rx_buf.pos = 0;
+    s->rx_buf.len = 0;
 
     s->disconnect_bh = qemu_bh_new(rp_disconnect_bh, s);
     QTAILQ_INIT(&s->pending_peer_syncs);
@@ -1538,6 +2222,10 @@ static void rp_unrealize(DeviceState *dev)
     aio_set_event_notifier(qemu_get_aio_context(), &s->event_notifier,
                             NULL, NULL, NULL);
 
+    if (s->pending_tx.timer) {
+        timer_free(s->pending_tx.timer);
+        s->pending_tx.timer = NULL;
+    }
     if (s->sync.ptimer) {
         ptimer_free(s->sync.ptimer);
         s->sync.ptimer = NULL;
@@ -1554,7 +2242,9 @@ static void rp_unrealize(DeviceState *dev)
     qatomic_store_release(&s->hello_received, false);
     qatomic_set(&s->peer_disconnected, false);
     qatomic_set(&s->doing_sync, false);
-    qatomic_store_release(&s->pending_tx.len, 0);
+    qemu_mutex_lock(&s->write_mutex);
+    rp_pending_tx_reset_locked(s);
+    qemu_mutex_unlock(&s->write_mutex);
     qatomic_set(&s->min_clk, 0);
     s->sync.in_flight = false;
     s->sync.aborted = false;
@@ -1563,6 +2253,9 @@ static void rp_unrealize(DeviceState *dev)
     s->rx_queue.wpos = 0;
     s->rx_queue.in_flight = 0;
     memset(s->rx_queue.inuse, 0, sizeof(s->rx_queue.inuse));
+    g_clear_pointer(&s->rx_buf.buf, g_free);
+    s->rx_buf.pos = 0;
+    s->rx_buf.len = 0;
     qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, NULL, NULL,
                              NULL, NULL, false);
     qemu_chr_fe_disconnect(&s->chr);

@@ -7,6 +7,8 @@
 #include "qemu/option.h"
 #include "qemu/sockets.h"
 #include "chardev/char-fe.h"
+#include "system/replay.h"
+#include "chardev/char-io.h"
 #include "system/system.h"
 #include "qapi/error.h"
 #include "qapi/qapi-commands-char.h"
@@ -1899,7 +1901,538 @@ static void char_socket_sync_read_concurrent_disconnect_test(void)
     unlink(sock_path);
     g_rmdir(tmp_dir);
 }
+
+typedef struct {
+    CharFrontend *be;
+    bool stop;
+    bool started;
+} ConcurrentWriteReconnectData;
+
+static void *concurrent_write_reconnect_worker(void *opaque)
+{
+    ConcurrentWriteReconnectData *data = opaque;
+    const uint8_t msg[8] = "PING1234";
+    struct iovec iov[2] = {
+        { .iov_base = (void *)msg, .iov_len = 4 },
+        { .iov_base = (void *)(msg + 4), .iov_len = 4 },
+    };
+
+    qatomic_set(&data->started, true);
+    while (!qatomic_read(&data->stop)) {
+        (void)qemu_chr_fe_write(data->be, msg, sizeof(msg));
+        (void)qemu_chr_fe_writev(data->be, iov, ARRAY_SIZE(iov));
+    }
+    return NULL;
+}
+
+static void char_socket_concurrent_write_reconnect_test(void)
+{
+    g_autofree char *tmp_dir = g_dir_make_tmp("qemu-char-wrconn-XXXXXX", NULL);
+    g_autofree char *sock_path = g_build_filename(tmp_dir, "test.sock", NULL);
+    g_autofree char *optstr = g_strdup_printf(
+        "backend=socket,id=wrconn-chr,path=%s,server=on,wait=off", sock_path);
+    QemuOpts *opts;
+    Chardev *chr;
+    CharFrontend be = {0};
+    SocketAddress addr = {
+        .type = SOCKET_ADDRESS_TYPE_UNIX,
+        .u.q_unix.path = sock_path,
+    };
+    ConcurrentWriteReconnectData data = {
+        .be = &be,
+    };
+    QemuThread worker;
+
+    g_assert_nonnull(tmp_dir);
+    opts = qemu_opts_parse_noisily(qemu_find_opts("chardev"), optstr, true);
+    g_assert_nonnull(opts);
+    chr = qemu_chr_new_from_opts(opts, NULL, &error_abort);
+    qemu_opts_del(opts);
+    g_assert_nonnull(chr);
+
+    qemu_chr_fe_init(&be, chr, &error_abort);
+    qemu_thread_create(&worker, "chr-wr-reconnect",
+                       concurrent_write_reconnect_worker, &data,
+                       QEMU_THREAD_JOINABLE);
+    while (!qatomic_read(&data.started)) {
+        g_usleep(100);
+    }
+
+    for (int i = 0; i < 32; i++) {
+        QIOChannelSocket *client = qio_channel_socket_new();
+        qio_channel_socket_connect_sync(client, &addr, &error_abort);
+        qemu_chr_wait_connected(chr, &error_abort);
+        g_usleep(200);
+        qemu_chr_fe_disconnect(&be);
+        object_unref(OBJECT(client));
+    }
+
+    qatomic_set(&data.stop, true);
+    qemu_thread_join(&worker);
+
+    qemu_chr_fe_deinit(&be, false);
+    object_unparent(OBJECT(chr));
+    unlink(sock_path);
+    g_rmdir(tmp_dir);
+}
+
+static void char_socket_writev_and_read_some_test(void)
+{
+    g_autofree char *tmp_dir = g_dir_make_tmp("qemu-char-iov-XXXXXX", NULL);
+    g_autofree char *sock_path = g_build_filename(tmp_dir, "test.sock", NULL);
+    g_autofree char *optstr = g_strdup_printf(
+        "backend=socket,id=iov-chr,path=%s,server=on,wait=off", sock_path);
+    QemuOpts *opts;
+    Chardev *chr;
+    CharFrontend be = {0};
+    QIOChannelSocket *client;
+    SocketAddress addr = {
+        .type = SOCKET_ADDRESS_TYPE_UNIX,
+        .u.q_unix.path = sock_path,
+    };
+    const char part0[] = "HDR:";
+    const size_t large_len = 96 * 1024;
+    g_autofree uint8_t *large = g_malloc(large_len);
+    g_autofree uint8_t *rx = g_malloc(sizeof(part0) - 1 + large_len);
+    struct iovec iov[3];
+    ssize_t written;
+    size_t got = 0;
+    const char small_msg[] = "hi";
+    uint8_t read_buf[4096];
+    int n;
+
+    for (size_t i = 0; i < large_len; i++) {
+        large[i] = (uint8_t)((i * 37 + 13) & 0xff);
+    }
+
+    g_assert_nonnull(tmp_dir);
+    opts = qemu_opts_parse_noisily(qemu_find_opts("chardev"), optstr, true);
+    g_assert_nonnull(opts);
+    chr = qemu_chr_new_from_opts(opts, NULL, &error_abort);
+    qemu_opts_del(opts);
+    g_assert_nonnull(chr);
+
+    qemu_chr_fe_init(&be, chr, &error_abort);
+
+    /* Disconnected writev must fail with EIO. */
+    iov[0].iov_base = (void *)part0;
+    iov[0].iov_len = sizeof(part0) - 1;
+    errno = 0;
+    written = qemu_chr_fe_writev_all(&be, iov, 1);
+    g_assert_cmpint(written, ==, -1);
+    g_assert_cmpint(errno, ==, EIO);
+
+    client = qio_channel_socket_new();
+    qio_channel_socket_connect_sync(client, &addr, &error_abort);
+    qemu_chr_wait_connected(chr, &error_abort);
+
+    /* Multi-iovec writev including a zero-length element and large payload. */
+    iov[0].iov_base = (void *)part0;
+    iov[0].iov_len = sizeof(part0) - 1;
+    iov[1].iov_base = (void *)"";
+    iov[1].iov_len = 0;
+    iov[2].iov_base = large;
+    iov[2].iov_len = large_len;
+
+    written = qemu_chr_fe_writev_all(&be, iov, ARRAY_SIZE(iov));
+    g_assert_cmpint(written, ==, (ssize_t)(sizeof(part0) - 1 + large_len));
+
+    while (got < (size_t)written) {
+        ssize_t r = qio_channel_read(QIO_CHANNEL(client), (char *)rx + got,
+                                     (size_t)written - got, &error_abort);
+        g_assert_cmpint(r, >, 0);
+        got += r;
+    }
+    g_assert_cmpmem(rx, sizeof(part0) - 1, part0, sizeof(part0) - 1);
+    g_assert_cmpmem(rx + sizeof(part0) - 1, large_len, large, large_len);
+
+    /* qemu_chr_fe_read_some() must return short reads immediately. */
+    qio_channel_write_all(QIO_CHANNEL(client), small_msg,
+                          sizeof(small_msg) - 1, &error_abort);
+    n = qemu_chr_fe_read_some(&be, read_buf, sizeof(read_buf));
+    g_assert_cmpint(n, ==, (int)(sizeof(small_msg) - 1));
+    g_assert_cmpmem(read_buf, n, small_msg, sizeof(small_msg) - 1);
+
+    object_unref(OBJECT(client));
+    qemu_chr_fe_disconnect(&be);
+    qemu_chr_fe_deinit(&be, false);
+    object_unparent(OBJECT(chr));
+    unlink(sock_path);
+    g_rmdir(tmp_dir);
+}
+
+typedef struct WritevBidiArg {
+    CharFrontend *be;
+    QIOChannel *peer;
+    const uint8_t *tx;
+    uint8_t *rx;
+    size_t len;
+    bool writer_started;
+} WritevBidiArg;
+
+static void *char_socket_bidi_writer(void *opaque)
+{
+    WritevBidiArg *arg = opaque;
+    struct iovec iov[2] = {
+        { .iov_base = (void *)arg->tx, .iov_len = arg->len / 2 },
+        { .iov_base = (void *)(arg->tx + arg->len / 2),
+          .iov_len = arg->len - arg->len / 2 },
+    };
+    ssize_t written;
+
+    qatomic_set(&arg->writer_started, true);
+    written = qemu_chr_fe_writev_all(arg->be, iov, ARRAY_SIZE(iov));
+    g_assert_cmpint(written, ==, (ssize_t)arg->len);
+    return NULL;
+}
+
+static void *char_socket_bidi_reader(void *opaque)
+{
+    WritevBidiArg *arg = opaque;
+    size_t got = 0;
+
+    while (got < arg->len) {
+        int r = qemu_chr_fe_read_some(arg->be, arg->rx + got,
+                                      (int)MIN(arg->len - got, (size_t)65536));
+        g_assert_cmpint(r, >, 0);
+        got += (size_t)r;
+    }
+    return NULL;
+}
+
+
+static void char_socket_clobber_errno_event(void *opaque, QEMUChrEvent event)
+{
+    if (event == CHR_EVENT_CLOSED) {
+        errno = EAGAIN;
+    }
+}
+
+static void char_socket_write_preserves_errno_test(void)
+{
+    g_autofree char *tmp_dir = g_dir_make_tmp("qemu-char-errno-XXXXXX", NULL);
+    g_autofree char *sock_path = g_build_filename(tmp_dir, "test.sock", NULL);
+    g_autofree char *optstr = g_strdup_printf(
+        "backend=socket,id=errno-chr,path=%s,server=on,wait=off", sock_path);
+    QemuOpts *opts;
+    Chardev *chr;
+    CharFrontend be = {0};
+    QIOChannelSocket *client;
+    SocketAddress addr = {
+        .type = SOCKET_ADDRESS_TYPE_UNIX,
+        .u.q_unix.path = sock_path,
+    };
+    const uint8_t payload[4] = { 1, 2, 3, 4 };
+    struct iovec iov = { .iov_base = (void *)payload, .iov_len = sizeof(payload) };
+    int r;
+    ssize_t rv;
+
+    g_assert_nonnull(tmp_dir);
+    opts = qemu_opts_parse_noisily(qemu_find_opts("chardev"), optstr, true);
+    g_assert_nonnull(opts);
+    chr = qemu_chr_new_from_opts(opts, NULL, &error_abort);
+    qemu_opts_del(opts);
+    g_assert_nonnull(chr);
+
+    qemu_chr_fe_init(&be, chr, &error_abort);
+    qemu_chr_fe_set_handlers(&be, NULL, NULL, char_socket_clobber_errno_event,
+                             NULL, NULL, NULL, true);
+
+    void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
+
+    /* Case 1: qemu_chr_fe_write() preserves EPIPE even when CLOSED event clobbers errno. */
+    client = qio_channel_socket_new();
+    qio_channel_socket_connect_sync(client, &addr, &error_abort);
+    qemu_chr_wait_connected(chr, &error_abort);
+    qio_channel_close(QIO_CHANNEL(client), &error_abort);
+    object_unref(OBJECT(client));
+
+    errno = 0;
+    r = qemu_chr_fe_write(&be, payload, sizeof(payload));
+    g_assert_cmpint(r, <, 0);
+    g_assert_cmpint(errno, !=, EAGAIN);
+
+    /* Case 2: qemu_chr_fe_writev() preserves EPIPE even when CLOSED event clobbers errno. */
+    client = qio_channel_socket_new();
+    qio_channel_socket_connect_sync(client, &addr, &error_abort);
+    qemu_chr_wait_connected(chr, &error_abort);
+    qio_channel_close(QIO_CHANNEL(client), &error_abort);
+    object_unref(OBJECT(client));
+
+    errno = 0;
+    rv = qemu_chr_fe_writev(&be, &iov, 1);
+    g_assert_cmpint(rv, <, 0);
+    g_assert_cmpint(errno, !=, EAGAIN);
+
+    /* Case 3: qemu_chr_fe_writev_all() with >16 iovecs preserves errno across unlock/g_free. */
+    {
+        struct iovec many_iov[20];
+        for (size_t i = 0; i < G_N_ELEMENTS(many_iov); i++) {
+            many_iov[i].iov_base = (void *)payload;
+            many_iov[i].iov_len = sizeof(payload);
+        }
+
+        client = qio_channel_socket_new();
+        qio_channel_socket_connect_sync(client, &addr, &error_abort);
+        qemu_chr_wait_connected(chr, &error_abort);
+        qio_channel_close(QIO_CHANNEL(client), &error_abort);
+        object_unref(OBJECT(client));
+
+        errno = 0;
+        rv = qemu_chr_fe_writev_all(&be, many_iov, G_N_ELEMENTS(many_iov));
+        g_assert_cmpint(rv, <, 0);
+        g_assert_cmpint(errno, !=, 0);
+        g_assert_cmpint(errno, !=, EAGAIN);
+    }
+
+    /* Case 4: non-blocking qemu_chr_fe_writev() preserves errno across unlock. */
+    {
+        struct iovec nb_iov[2] = {
+            { .iov_base = (void *)payload, .iov_len = sizeof(payload) },
+            { .iov_base = (void *)payload, .iov_len = sizeof(payload) },
+        };
+
+        client = qio_channel_socket_new();
+        qio_channel_socket_connect_sync(client, &addr, &error_abort);
+        qemu_chr_wait_connected(chr, &error_abort);
+        qio_channel_close(QIO_CHANNEL(client), &error_abort);
+        object_unref(OBJECT(client));
+
+        errno = 0;
+        rv = qemu_chr_fe_writev(&be, nb_iov, G_N_ELEMENTS(nb_iov));
+        g_assert_cmpint(rv, <, 0);
+        g_assert_cmpint(errno, !=, 0);
+        g_assert_cmpint(errno, !=, EAGAIN);
+    }
+
+    /*
+     * Case 5: non-blocking qemu_chr_fe_write() with logfile enabled must not
+     * log unwritten bytes on EAGAIN and must preserve errno across
+     * qemu_chr_write_log() / unlock.
+     */
+    {
+        g_autofree char *log_path = g_build_filename(tmp_dir, "chr.log", NULL);
+        g_autofree char *log_sock = g_build_filename(tmp_dir, "log.sock", NULL);
+        g_autofree char *log_opt = g_strdup_printf(
+            "backend=socket,id=errno-log-chr,path=%s,server=on,wait=off,logfile=%s",
+            log_sock, log_path);
+        SocketAddress log_addr = {
+            .type = SOCKET_ADDRESS_TYPE_UNIX,
+            .u.q_unix.path = log_sock,
+        };
+        Chardev *log_chr = qemu_chr_new_from_opts(
+            qemu_opts_parse_noisily(qemu_find_opts("chardev"), log_opt, true),
+            NULL, &error_abort);
+        CharFrontend log_be = {0};
+        uint8_t chunk[4096];
+        size_t total_written = 0;
+        bool saw_eagain = false;
+        struct stat st;
+        int saved_logfd;
+
+        memset(chunk, 0x5a, sizeof(chunk));
+        qemu_chr_fe_init(&log_be, log_chr, &error_abort);
+
+        client = qio_channel_socket_new();
+        qio_channel_socket_connect_sync(client, &log_addr, &error_abort);
+        qemu_chr_wait_connected(log_chr, &error_abort);
+
+        for (int i = 0; i < 4096; i++) {
+            errno = 0;
+            r = qemu_chr_fe_write(&log_be, chunk, sizeof(chunk));
+            if (r > 0) {
+                total_written += (size_t)r;
+            } else {
+                g_assert_cmpint(r, <, 0);
+                g_assert_cmpint(errno, ==, EAGAIN);
+                saw_eagain = true;
+                break;
+            }
+        }
+        g_assert_true(saw_eagain);
+        g_assert_cmpint(stat(log_path, &st), ==, 0);
+        g_assert_cmpuint((uint64_t)st.st_size, ==, total_written);
+
+        /* Also verify errno is preserved when log write itself fails (EBADF). */
+        saved_logfd = log_chr->logfd;
+        log_chr->logfd = 999999;
+        qio_channel_close(QIO_CHANNEL(client), &error_abort);
+        object_unref(OBJECT(client));
+        errno = 0;
+        r = qemu_chr_fe_write(&log_be, payload, sizeof(payload));
+        log_chr->logfd = saved_logfd;
+        g_assert_cmpint(r, <, 0);
+        g_assert_cmpint(errno, !=, EBADF);
+        g_assert_cmpint(errno, !=, 0);
+        g_assert_cmpint(errno, !=, EAGAIN);
+
+        qemu_chr_fe_deinit(&log_be, true);
+        g_unlink(log_path);
+        g_unlink(log_sock);
+    }
+
+    signal(SIGPIPE, old_sigpipe);
+    qemu_chr_fe_deinit(&be, true);
+    g_unlink(sock_path);
+    g_rmdir(tmp_dir);
+}
+
+static void char_socket_writev_eagain_no_starve_sync_read_test(void)
+{
+    g_autofree char *tmp_dir = g_dir_make_tmp("qemu-char-bidi-XXXXXX", NULL);
+    g_autofree char *sock_path = g_build_filename(tmp_dir, "test.sock", NULL);
+    g_autofree char *optstr = g_strdup_printf(
+        "backend=socket,id=bidi-chr,path=%s,server=on,wait=off", sock_path);
+    const size_t xfer_len = 2 * 1024 * 1024;
+    g_autofree uint8_t *q2p_tx = g_malloc(xfer_len);
+    g_autofree uint8_t *q2p_rx = g_malloc(xfer_len);
+    g_autofree uint8_t *p2q_tx = g_malloc(xfer_len);
+    g_autofree uint8_t *p2q_rx = g_malloc(xfer_len);
+    QemuOpts *opts;
+    Chardev *chr;
+    CharFrontend be = {0};
+    QIOChannelSocket *client;
+    SocketAddress addr = {
+        .type = SOCKET_ADDRESS_TYPE_UNIX,
+        .u.q_unix.path = sock_path,
+    };
+    WritevBidiArg arg = {
+        .be = &be,
+        .tx = q2p_tx,
+        .rx = p2q_rx,
+        .len = xfer_len,
+    };
+    QemuThread writer_th, reader_th;
+    size_t got = 0;
+
+    for (size_t i = 0; i < xfer_len; i++) {
+        q2p_tx[i] = (uint8_t)((i * 29 + 3) & 0xff);
+        p2q_tx[i] = (uint8_t)((i * 53 + 11) & 0xff);
+    }
+
+    g_assert_nonnull(tmp_dir);
+    opts = qemu_opts_parse_noisily(qemu_find_opts("chardev"), optstr, true);
+    g_assert_nonnull(opts);
+    chr = qemu_chr_new_from_opts(opts, NULL, &error_abort);
+    qemu_opts_del(opts);
+    g_assert_nonnull(chr);
+
+    qemu_chr_fe_init(&be, chr, &error_abort);
+
+    client = qio_channel_socket_new();
+    qio_channel_socket_connect_sync(client, &addr, &error_abort);
+    qemu_chr_wait_connected(chr, &error_abort);
+
+    /*
+     * Start a blocked writev_all (2 MiB > Unix socket buffer -> hits EAGAIN
+     * while holding chr_write_lock), then simulate a single-threaded peer
+     * blocking in write_all(2 MiB) before reading QEMU's data. The reader
+     * thread must not be starved by chr_write_lock.
+     */
+    qemu_thread_create(&writer_th, "chr-bidi-wr", char_socket_bidi_writer,
+                       &arg, QEMU_THREAD_JOINABLE);
+    while (!qatomic_read(&arg.writer_started)) {
+        g_usleep(1000);
+    }
+    g_usleep(20000);
+
+    qemu_thread_create(&reader_th, "chr-bidi-rd", char_socket_bidi_reader,
+                       &arg, QEMU_THREAD_JOINABLE);
+
+    qio_channel_write_all(QIO_CHANNEL(client), p2q_tx, xfer_len, &error_abort);
+    while (got < xfer_len) {
+        ssize_t r = qio_channel_read(QIO_CHANNEL(client),
+                                     (char *)q2p_rx + got,
+                                     xfer_len - got, &error_abort);
+        g_assert_cmpint(r, >, 0);
+        got += (size_t)r;
+    }
+
+    qemu_thread_join(&writer_th);
+    qemu_thread_join(&reader_th);
+    g_assert_cmpmem(q2p_rx, xfer_len, q2p_tx, xfer_len);
+    g_assert_cmpmem(p2q_rx, xfer_len, p2q_tx, xfer_len);
+
+    object_unref(OBJECT(client));
+    qemu_chr_fe_disconnect(&be);
+    qemu_chr_fe_deinit(&be, false);
+    object_unparent(OBJECT(chr));
+    unlink(sock_path);
+    g_rmdir(tmp_dir);
+}
 #endif
+
+typedef struct WritevAtomicArg {
+    CharFrontend *be;
+    char ch;
+    int iters;
+} WritevAtomicArg;
+
+static void *char_ringbuf_writev_worker(void *opaque)
+{
+    WritevAtomicArg *arg = opaque;
+    char seg0[4], seg1[4], seg2[4], seg3[4];
+    struct iovec iov[4] = {
+        { .iov_base = seg0, .iov_len = sizeof(seg0) },
+        { .iov_base = seg1, .iov_len = sizeof(seg1) },
+        { .iov_base = seg2, .iov_len = sizeof(seg2) },
+        { .iov_base = seg3, .iov_len = sizeof(seg3) },
+    };
+
+    memset(seg0, arg->ch, sizeof(seg0));
+    memset(seg1, arg->ch, sizeof(seg1));
+    memset(seg2, arg->ch, sizeof(seg2));
+    memset(seg3, arg->ch, sizeof(seg3));
+
+    for (int i = 0; i < arg->iters; i++) {
+        ssize_t n = qemu_chr_fe_writev_all(arg->be, iov, ARRAY_SIZE(iov));
+        g_assert_cmpint(n, ==, 16);
+    }
+    return NULL;
+}
+
+static void char_ringbuf_writev_atomic_test(void)
+{
+    const int iters = 1000;
+    const size_t rec_len = 16;
+    const size_t total_len = (size_t)iters * 2 * rec_len;
+    QemuOpts *opts;
+    Chardev *chr;
+    CharFrontend be = {0};
+    QemuThread t1, t2;
+    WritevAtomicArg a1 = { .be = &be, .ch = 'A', .iters = iters };
+    WritevAtomicArg a2 = { .be = &be, .ch = 'B', .iters = iters };
+    g_autofree char *data = NULL;
+
+    opts = qemu_opts_create(qemu_find_opts("chardev"), "writev-rb",
+                            1, &error_abort);
+    qemu_opt_set(opts, "backend", "ringbuf", &error_abort);
+    qemu_opt_set(opts, "size", "65536", &error_abort);
+    chr = qemu_chr_new_from_opts(opts, NULL, &error_abort);
+    g_assert_nonnull(chr);
+    qemu_opts_del(opts);
+
+    qemu_chr_fe_init(&be, chr, &error_abort);
+
+    qemu_thread_create(&t1, "wv-1", char_ringbuf_writev_worker, &a1,
+                       QEMU_THREAD_JOINABLE);
+    qemu_thread_create(&t2, "wv-2", char_ringbuf_writev_worker, &a2,
+                       QEMU_THREAD_JOINABLE);
+    qemu_thread_join(&t1);
+    qemu_thread_join(&t2);
+
+    data = qmp_ringbuf_read("writev-rb", total_len, false, 0, &error_abort);
+    g_assert_cmpuint(strlen(data), ==, total_len);
+    for (size_t off = 0; off < total_len; off += rec_len) {
+        char expected = data[off];
+        g_assert_true(expected == 'A' || expected == 'B');
+        for (size_t j = 1; j < rec_len; j++) {
+            g_assert_cmpint(data[off + j], ==, expected);
+        }
+    }
+
+    qemu_chr_fe_deinit(&be, true);
+}
 
 
 #if defined(HAVE_CHARDEV_SERIAL) && !defined(WIN32)
@@ -2183,6 +2716,336 @@ static SocketAddress unixaddr = {
 };
 #endif
 
+
+#define TYPE_TEST_SENDV_CHANNEL "test-sendv-channel"
+OBJECT_DECLARE_SIMPLE_TYPE(TestSendvChannel, TEST_SENDV_CHANNEL)
+
+struct TestSendvChannel {
+    QIOChannel parent;
+    ssize_t results[4];
+    int call_count;
+};
+
+static ssize_t test_sendv_channel_writev(QIOChannel *ioc,
+                                         const struct iovec *iov,
+                                         size_t niov,
+                                         int *fds, size_t nfds,
+                                         int flags, Error **errp)
+{
+    TestSendvChannel *ch = TEST_SENDV_CHANNEL(ioc);
+    g_assert_cmpint(ch->call_count, <, ARRAY_SIZE(ch->results));
+    return ch->results[ch->call_count++];
+}
+
+static void test_sendv_channel_class_init(ObjectClass *klass, const void *data)
+{
+    QIOChannelClass *ioc_klass = QIO_CHANNEL_CLASS(klass);
+    ioc_klass->io_writev = test_sendv_channel_writev;
+}
+
+static const TypeInfo test_sendv_channel_info = {
+    .name = TYPE_TEST_SENDV_CHANNEL,
+    .parent = TYPE_QIO_CHANNEL,
+    .instance_size = sizeof(TestSendvChannel),
+    .class_init = test_sendv_channel_class_init,
+};
+
+static void char_io_sendv_partial_error_and_zero_test(void)
+{
+    static bool registered;
+    TestSendvChannel *ch;
+    char buf[8] = "abcdefgh";
+    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+    ssize_t ret;
+
+    if (!registered) {
+        type_register_static(&test_sendv_channel_info);
+        registered = true;
+    }
+
+    /* Case 1: Partial write followed by hard error must preserve written count. */
+    ch = TEST_SENDV_CHANNEL(object_new(TYPE_TEST_SENDV_CHANNEL));
+    ch->results[0] = 4;
+    ch->results[1] = -1;
+    ch->call_count = 0;
+    ret = io_channel_sendv_full(QIO_CHANNEL(ch), &iov, 1, NULL, 0);
+    g_assert_cmpint(ret, ==, 4);
+    g_assert_cmpint(ch->call_count, ==, 2);
+    object_unref(OBJECT(ch));
+
+    /* Case 2: Zero-byte write must break out instead of spinning forever. */
+    ch = TEST_SENDV_CHANNEL(object_new(TYPE_TEST_SENDV_CHANNEL));
+    ch->results[0] = 4;
+    ch->results[1] = 0;
+    ch->results[2] = 0;
+    ch->results[3] = 0;
+    ch->call_count = 0;
+    ret = io_channel_sendv_full(QIO_CHANNEL(ch), &iov, 1, NULL, 0);
+    g_assert_cmpint(ret, ==, 4);
+    g_assert_cmpint(ch->call_count, ==, 2);
+    object_unref(OBJECT(ch));
+}
+
+#define TYPE_CHARDEV_TEST_FALLBACK "chardev-test-fallback"
+OBJECT_DECLARE_SIMPLE_TYPE(TestFallbackChardev, CHARDEV_TEST_FALLBACK)
+
+struct TestFallbackChardev {
+    Chardev parent_obj;
+    int results[4];
+    int errnos[4];
+    int call_count;
+};
+
+static int test_fallback_chr_write(Chardev *chr, const uint8_t *buf, int len)
+{
+    TestFallbackChardev *s = CHARDEV_TEST_FALLBACK(chr);
+    int idx = s->call_count++;
+
+    g_assert_cmpint(idx, <, (int)G_N_ELEMENTS(s->results));
+    if (s->results[idx] < 0) {
+        errno = s->errnos[idx];
+    }
+    return s->results[idx];
+}
+
+static void test_fallback_chr_class_init(ObjectClass *oc, const void *data)
+{
+    ChardevClass *cc = CHARDEV_CLASS(oc);
+
+    cc->chr_write = test_fallback_chr_write;
+    cc->chr_writev = NULL;
+}
+
+static const TypeInfo test_fallback_chr_type = {
+    .name = TYPE_CHARDEV_TEST_FALLBACK,
+    .parent = TYPE_CHARDEV,
+    .instance_size = sizeof(TestFallbackChardev),
+    .class_init = test_fallback_chr_class_init,
+};
+
+static void char_writev_fallback_partial_error_test(void)
+{
+    static bool registered;
+    TestFallbackChardev *s;
+    CharFrontend be = {0};
+    const char buf1[4] = "abcd";
+    const char buf2[4] = "efgh";
+    struct iovec iov[2] = {
+        { .iov_base = (void *)buf1, .iov_len = sizeof(buf1) },
+        { .iov_base = (void *)buf2, .iov_len = sizeof(buf2) },
+    };
+    ssize_t ret;
+
+    if (!registered) {
+        if (!object_class_by_name(TYPE_CHARDEV_TEST_FALLBACK)) {
+            type_register_static(&test_fallback_chr_type);
+        }
+        registered = true;
+    }
+
+    s = CHARDEV_TEST_FALLBACK(object_new(TYPE_CHARDEV_TEST_FALLBACK));
+    qemu_chr_fe_init(&be, CHARDEV(s), &error_abort);
+
+    /* Case 1: non-blocking writev preserves partial written count on EPIPE. */
+    s->results[0] = 4;
+    s->results[1] = -1;
+    s->errnos[1] = EPIPE;
+    s->call_count = 0;
+    errno = 0;
+    ret = qemu_chr_fe_writev(&be, iov, 2);
+    g_assert_cmpint(ret, ==, 4);
+    g_assert_cmpint(s->call_count, ==, 2);
+
+    /* Case 2: non-blocking writev preserves partial written count on 0 return. */
+    s->results[0] = 4;
+    s->results[1] = 0;
+    s->call_count = 0;
+    ret = qemu_chr_fe_writev(&be, iov, 2);
+    g_assert_cmpint(ret, ==, 4);
+    g_assert_cmpint(s->call_count, ==, 2);
+
+    /* Case 3: immediate error with written == 0 returns -1 and preserves errno. */
+    s->results[0] = -1;
+    s->errnos[0] = EPIPE;
+    s->call_count = 0;
+    errno = 0;
+    ret = qemu_chr_fe_writev(&be, iov, 2);
+    g_assert_cmpint(ret, ==, -1);
+    g_assert_cmpint(errno, ==, EPIPE);
+
+    /* Case 4: writev_all still returns -1 and preserves errno on partial error. */
+    s->results[0] = 4;
+    s->results[1] = -1;
+    s->errnos[1] = EPIPE;
+    s->call_count = 0;
+    errno = 0;
+    ret = qemu_chr_fe_writev_all(&be, iov, 2);
+    g_assert_cmpint(ret, ==, -1);
+    g_assert_cmpint(errno, ==, EPIPE);
+
+    qemu_chr_fe_deinit(&be, false);
+    object_unref(OBJECT(s));
+}
+
+static struct {
+    int res[4];
+    int offset[4];
+    int errnos[4];
+    int call_count;
+} replay_write_mock;
+
+void replay_char_write_event_load(int *res, int *offset)
+{
+    int idx = replay_write_mock.call_count++;
+
+    g_assert_cmpint(idx, <, (int)G_N_ELEMENTS(replay_write_mock.res));
+    *res = replay_write_mock.res[idx];
+    *offset = replay_write_mock.offset[idx];
+    if (*res < 0) {
+        errno = replay_write_mock.errnos[idx];
+    }
+}
+
+bool replay_events_enabled(void)
+{
+    return false;
+}
+
+int64_t replay_save_clock(ReplayClockKind kind, int64_t clock,
+                          int64_t raw_icount)
+{
+    abort();
+}
+
+int64_t replay_read_clock(ReplayClockKind kind, int64_t raw_icount)
+{
+    abort();
+}
+
+uint64_t replay_get_current_icount(void)
+{
+    return 0;
+}
+
+void replay_bh_schedule_event(QEMUBH *bh)
+{
+    qemu_bh_schedule(bh);
+}
+
+void replay_bh_schedule_oneshot_event(AioContext *ctx, QEMUBHFunc *cb,
+                                      void *opaque)
+{
+    aio_bh_schedule_oneshot(ctx, cb, opaque);
+}
+
+bool replay_checkpoint(ReplayCheckpoint checkpoint)
+{
+    return true;
+}
+
+void replay_mutex_lock(void)
+{
+}
+
+void replay_mutex_unlock(void)
+{
+}
+
+void replay_register_char_driver(Chardev *chr)
+{
+}
+
+void replay_chr_be_write(Chardev *s, const uint8_t *buf, int len)
+{
+    abort();
+}
+
+void replay_char_write_event_save(int res, int offset)
+{
+    abort();
+}
+
+int replay_char_read_all_load(uint8_t *buf)
+{
+    abort();
+}
+
+void replay_char_read_all_save_error(int res)
+{
+    abort();
+}
+
+void replay_char_read_all_save_buf(uint8_t *buf, int offset)
+{
+    abort();
+}
+
+static void char_writev_replay_partial_error_test(void)
+{
+    static bool registered;
+    TestFallbackChardev *s;
+    CharFrontend be = {0};
+    const char buf1[4] = "abcd";
+    const char buf2[4] = "efgh";
+    struct iovec iov[2] = {
+        { .iov_base = (void *)buf1, .iov_len = INT_MAX },
+        { .iov_base = (void *)buf2, .iov_len = sizeof(buf2) },
+    };
+    ssize_t ret;
+
+    if (!registered) {
+        if (!object_class_by_name(TYPE_CHARDEV_TEST_FALLBACK)) {
+            type_register_static(&test_fallback_chr_type);
+        }
+        registered = true;
+    }
+
+    s = CHARDEV_TEST_FALLBACK(object_new(TYPE_CHARDEV_TEST_FALLBACK));
+    qemu_chr_set_feature(CHARDEV(s), QEMU_CHAR_FEATURE_REPLAY);
+    qemu_chr_fe_init(&be, CHARDEV(s), &error_abort);
+
+    replay_mode = REPLAY_MODE_PLAY;
+
+    /* Case 1: non-blocking replay writev preserves partial written count on EPIPE. */
+    memset(&replay_write_mock, 0, sizeof(replay_write_mock));
+    replay_write_mock.res[0] = INT_MAX;
+    replay_write_mock.offset[0] = 0;
+    replay_write_mock.res[1] = -1;
+    replay_write_mock.offset[1] = 0;
+    replay_write_mock.errnos[1] = EPIPE;
+    errno = 0;
+    ret = qemu_chr_fe_writev(&be, iov, 2);
+    g_assert_cmpint(ret, ==, INT_MAX);
+    g_assert_cmpint(replay_write_mock.call_count, ==, 2);
+
+    /* Case 2: writev_all still returns -1 and preserves errno on partial error. */
+    memset(&replay_write_mock, 0, sizeof(replay_write_mock));
+    replay_write_mock.res[0] = INT_MAX;
+    replay_write_mock.offset[0] = 0;
+    replay_write_mock.res[1] = -1;
+    replay_write_mock.offset[1] = 0;
+    replay_write_mock.errnos[1] = EPIPE;
+    errno = 0;
+    ret = qemu_chr_fe_writev_all(&be, iov, 2);
+    g_assert_cmpint(ret, ==, -1);
+    g_assert_cmpint(errno, ==, EPIPE);
+
+    /* Case 3: writev_all preserves written count when a later chunk returns 0. */
+    memset(&replay_write_mock, 0, sizeof(replay_write_mock));
+    replay_write_mock.res[0] = INT_MAX;
+    replay_write_mock.offset[0] = 0;
+    replay_write_mock.res[1] = 0;
+    replay_write_mock.offset[1] = 0;
+    errno = 0;
+    ret = qemu_chr_fe_writev_all(&be, iov, 2);
+    g_assert_cmpint(ret, ==, INT_MAX);
+    g_assert_cmpint(replay_write_mock.call_count, ==, 2);
+
+    replay_mode = REPLAY_MODE_NONE;
+    qemu_chr_fe_deinit(&be, false);
+    object_unref(OBJECT(s));
+}
+
 int main(int argc, char **argv)
 {
     bool has_ipv4, has_ipv6;
@@ -2203,6 +3066,8 @@ int main(int argc, char **argv)
     g_test_add_func("/char/null", char_null_test);
     g_test_add_func("/char/invalid", char_invalid_test);
     g_test_add_func("/char/ringbuf", char_ringbuf_test);
+    g_test_add_func("/char/ringbuf/writev-atomic",
+                    char_ringbuf_writev_atomic_test);
     g_test_add_func("/char/mux", char_mux_test);
     g_test_add_func("/char/hub", char_hub_test);
 #ifdef _WIN32
@@ -2289,6 +3154,14 @@ int main(int argc, char **argv)
                     char_socket_sync_read_nonblocking_write_test);
     g_test_add_func("/char/socket/sync-read-concurrent-disconnect",
                     char_socket_sync_read_concurrent_disconnect_test);
+    g_test_add_func("/char/socket/concurrent-write-reconnect",
+                    char_socket_concurrent_write_reconnect_test);
+    g_test_add_func("/char/socket/writev-and-read-some",
+                    char_socket_writev_and_read_some_test);
+    g_test_add_func("/char/socket/writev-eagain-no-starve-sync-read",
+                    char_socket_writev_eagain_no_starve_sync_read_test);
+    g_test_add_func("/char/socket/write-preserves-errno",
+                    char_socket_write_preserves_errno_test);
 #endif
 
     g_test_add_func("/char/udp", char_udp_test);
@@ -2300,6 +3173,12 @@ int main(int argc, char **argv)
 #endif
     g_test_add_func("/char/hotswap", char_hotswap_test);
     g_test_add_func("/char/websocket", char_websock_test);
+    g_test_add_func("/char/io/sendv-partial-error-and-zero",
+                    char_io_sendv_partial_error_and_zero_test);
+    g_test_add_func("/char/writev-replay-partial-error",
+                    char_writev_replay_partial_error_test);
+    g_test_add_func("/char/writev-fallback-partial-error",
+                    char_writev_fallback_partial_error_test);
 
 end:
     return g_test_run();

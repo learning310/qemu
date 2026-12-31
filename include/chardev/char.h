@@ -225,6 +225,9 @@ void qemu_chr_set_feature(Chardev *chr,
 QemuOpts *qemu_chr_parse_compat(const char *label, const char *filename,
                                 bool permit_mux_mon);
 int qemu_chr_write(Chardev *s, const uint8_t *buf, int len, bool write_all);
+ssize_t qemu_chr_writev(Chardev *s, const struct iovec *iov, size_t niov,
+                        bool write_all);
+ssize_t qemu_chr_writev_all(Chardev *s, const struct iovec *iov, size_t niov);
 #define qemu_chr_write_all(s, buf, len) qemu_chr_write(s, buf, len, true)
 int qemu_chr_wait_connected(Chardev *chr, Error **errp);
 
@@ -265,6 +268,9 @@ struct ChardevClass {
 
     /* write buf to the backend */
     int (*chr_write)(Chardev *s, const uint8_t *buf, int len);
+
+    /* write scatter-gather iovecs to the backend (chr_write_lock held) */
+    ssize_t (*chr_writev)(Chardev *s, const struct iovec *iov, size_t niov);
 
     /*
      * Read from the backend (blocking). A typical front-end will instead rely

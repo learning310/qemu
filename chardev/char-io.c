@@ -22,6 +22,7 @@
  * THE SOFTWARE.
  */
 #include "qemu/osdep.h"
+#include "qemu/iov.h"
 #include "chardev/char-io.h"
 
 typedef struct IOWatchPoll {
@@ -186,6 +187,69 @@ int io_channel_send_full(QIOChannel *ioc,
 int io_channel_send(QIOChannel *ioc, const void *buf, size_t len)
 {
     return io_channel_send_full(ioc, buf, len, NULL, 0);
+}
+
+ssize_t io_channel_sendv_full(QIOChannel *ioc, const struct iovec *iov,
+                              size_t niov, int *fds, size_t nfds)
+{
+    struct iovec stack_iov[8];
+    struct iovec *local_iov;
+    struct iovec *cur_iov;
+    unsigned int nlocal_iov;
+    size_t total_size;
+    ssize_t total = 0;
+
+    if (!niov) {
+        return 0;
+    }
+
+    total_size = iov_size(iov, niov);
+    if (!total_size) {
+        return 0;
+    }
+
+    local_iov = niov <= ARRAY_SIZE(stack_iov) ? stack_iov :
+                g_new(struct iovec, niov);
+    nlocal_iov = iov_copy(local_iov, niov, iov, niov, 0, total_size);
+    cur_iov = local_iov;
+
+    while (nlocal_iov > 0) {
+        ssize_t ret = qio_channel_writev_full(ioc, cur_iov, nlocal_iov,
+                                              fds, nfds, 0, NULL);
+        if (ret == QIO_CHANNEL_ERR_BLOCK) {
+            if (local_iov != stack_iov) {
+                g_free(local_iov);
+            }
+            if (total > 0) {
+                return total;
+            }
+            errno = EAGAIN;
+            return -1;
+        } else if (ret < 0) {
+            if (local_iov != stack_iov) {
+                g_free(local_iov);
+            }
+            if (total > 0) {
+                return total;
+            }
+            errno = EINVAL;
+            return -1;
+        } else if (ret == 0) {
+            break;
+        }
+
+        total += ret;
+        iov_discard_front(&cur_iov, &nlocal_iov, ret);
+        if (ret > 0) {
+            fds = NULL;
+            nfds = 0;
+        }
+    }
+
+    if (local_iov != stack_iov) {
+        g_free(local_iov);
+    }
+    return total;
 }
 
 void remove_listener_fd_in_watch(Chardev *chr)

@@ -48,6 +48,9 @@ typedef ChardevClass SocketChardevClass;
 
 struct SocketChardev {
     Chardev parent;
+    /* Leaf lock protecting ioc, state, shutting_down, sync_read_inflight, read_msgfds.
+     * Lock ordering: chr->chr_write_lock -> s->ioc_lock. */
+    QemuMutex ioc_lock;
     QIOChannel *ioc; /* Client I/O channel */
     QIOChannelSocket *sioc; /* Client master channel */
     QIONetListener *listener;

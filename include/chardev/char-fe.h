@@ -255,6 +255,44 @@ int qemu_chr_fe_write(CharFrontend *c, const uint8_t *buf, int len);
 int qemu_chr_fe_write_all(CharFrontend *c, const uint8_t *buf, int len);
 
 /**
+ * qemu_chr_fe_writev:
+ * @iov: array of iovec buffers to send
+ * @niov: number of elements in @iov
+ *
+ * Non-blocking scatter-gather write to a character backend from the front end.
+ * May return a partial write or -1 with errno == EAGAIN if the backend cannot
+ * accept more data immediately. This function is thread-safe.
+ *
+ * Returns: total bytes written (0 if no associated Chardev) or -1 on error.
+ */
+ssize_t qemu_chr_fe_writev(CharFrontend *c, const struct iovec *iov,
+                           size_t niov);
+
+/**
+ * qemu_chr_fe_writev_all:
+ * @iov: array of iovec buffers to send
+ * @niov: number of elements in @iov
+ *
+ * Write scatter-gather data to a character backend from the front end.
+ * Blocks until all bytes are written or an error occurs. This function
+ * is thread-safe.
+ *
+ * Returns: total bytes written (0 if no associated Chardev) or -1 on error.
+ */
+ssize_t qemu_chr_fe_writev_all(CharFrontend *c, const struct iovec *iov,
+                               size_t niov);
+
+/**
+ * qemu_chr_fe_read_some:
+ * @buf: the data buffer
+ * @len: maximum number of bytes to read
+ *
+ * Perform a single synchronous read from the back end, returning as soon as
+ * at least one byte is available (or 0 on EOF / -1 on error).
+ */
+int qemu_chr_fe_read_some(CharFrontend *c, uint8_t *buf, int len);
+
+/**
  * qemu_chr_fe_read_all:
  * @buf: the data buffer
  * @len: the number of bytes to read
